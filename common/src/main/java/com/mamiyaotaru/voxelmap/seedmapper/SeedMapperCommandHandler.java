@@ -961,8 +961,6 @@ public final class SeedMapperCommandHandler {
 
     /** An expanding search starts here and doubles until it finds something or hits its limit. */
     private static final int GEAR_START_RADIUS = 2048;
-    /** How many of a slot's enchantments count as "found" when no {@code quality} was given. */
-    private static final int GEAR_DEFAULT_QUALITY = 3;
 
     /** Asks the running gear scan, if any, to stop after its current region. */
     public static void cancelGearScan() {
@@ -1059,8 +1057,9 @@ public final class SeedMapperCommandHandler {
             throw new IllegalStateException("No structure with predictable loot exists in this dimension.");
         }
         int quality = selection.parsed().quality() > 0
-                ? Math.min(selection.parsed().quality(), 10)
-                : GEAR_DEFAULT_QUALITY;
+                ? selection.parsed().quality()
+                : VoxelConstants.getVoxelMapInstance().getSeedMapperOptions().gearScanQuality;
+        quality = Math.max(1, Math.min(10, quality));
         return new GearReport(selection.setMode(), selection.queryLabel(), describeGearStructures(structureIds),
                 selection.labels(), selection.queries(), seed, mcVersion, dimension, structureIds,
                 fromX != null ? fromX : commandX(), fromZ != null ? fromZ : commandZ(),

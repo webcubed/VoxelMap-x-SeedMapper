@@ -56,6 +56,8 @@ public class SeedMapperSettingsManager implements ISubSettingsManager {
     public int minimapDistantMarkerRange = 2048;
     /** How far {@code /seedmap locate gear} looks for matching loot, in blocks. */
     public int gearScanMaxRadius = 8192;
+    /** How many of a set slot's enchantments count as found when an until_found set search expands. */
+    public int gearScanQuality = 3;
     public boolean elytraDetection = false;
     public boolean containerDetection = false;
     public boolean spawnerDetection = false;
@@ -103,6 +105,7 @@ public class SeedMapperSettingsManager implements ISubSettingsManager {
                     case "SeedMapper Show Distant" -> showDistant = Boolean.parseBoolean(curLine[1]);
                     case "SeedMapper Show Lootable Only" -> showLootableOnly = Boolean.parseBoolean(curLine[1]);
                     case "SeedMapper Gear Scan Max Radius" -> gearScanMaxRadius = Mth.clamp(Integer.parseInt(curLine[1]), 256, 262144);
+                    case "SeedMapper Gear Scan Quality" -> gearScanQuality = Mth.clamp(Integer.parseInt(curLine[1]), 1, 5);
                     case "SeedMapper Large Biomes" -> largeBiomes = Boolean.parseBoolean(curLine[1]);
                     case "SeedMapper Minecraft Version" -> minecraftVersion = SeedMapperCompat.normalizeVersionId(curLine[1]);
                     case "SeedMapper Show Player Direction Arrow" -> {
@@ -217,6 +220,7 @@ public class SeedMapperSettingsManager implements ISubSettingsManager {
         out.println("SeedMapper Show Distant:" + showDistant);
         out.println("SeedMapper Show Lootable Only:" + showLootableOnly);
         out.println("SeedMapper Gear Scan Max Radius:" + gearScanMaxRadius);
+        out.println("SeedMapper Gear Scan Quality:" + gearScanQuality);
         out.println("SeedMapper Large Biomes:" + largeBiomes);
         out.println("SeedMapper Minecraft Version:" + minecraftVersion);
         out.println("SeedMapper Manual Seed:" + manualSeed);

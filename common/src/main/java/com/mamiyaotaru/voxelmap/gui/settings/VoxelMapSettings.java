@@ -853,6 +853,20 @@ public final class VoxelMapSettings {
                                 () -> SeedMapperCommandHandler.handleChatCommand("seedmap locate treasurecluster")),
                         openScreen("seedmapper.standaloneMap", "options.voxelmap.seedmapper.standaloneMap", host, GuiSeedMapperMap::new)),
                 group("options.voxelmap.group.seedmapperLocate",
+                        SettingsOption.slider("seedmapper.gearScanRadius", "options.voxelmap.seedmapper.gearScanRadius", tooltip("seedmapper.gearScanRadius"),
+                                () -> (double) seed.gearScanMaxRadius,
+                                value -> {
+                                    seed.gearScanMaxRadius = Math.max(256, ((int) Math.round(value / 256.0D)) * 256);
+                                    MapSettingsManager.instance.saveAll();
+                                },
+                                256, 65536, 256, value -> Component.literal(String.valueOf(((int) Math.round(value / 256.0D)) * 256)), () -> true, Component::empty, 0),
+                        SettingsOption.slider("seedmapper.gearScanQuality", "options.voxelmap.seedmapper.gearScanQuality", tooltip("seedmapper.gearScanQuality"),
+                                () -> (double) seed.gearScanQuality,
+                                value -> {
+                                    seed.gearScanQuality = Math.max(1, (int) Math.round(value));
+                                    MapSettingsManager.instance.saveAll();
+                                },
+                                1, 5, 1, value -> Component.literal(String.valueOf((int) Math.round(value))), () -> true, Component::empty, 0),
                         openScreen("seedmapper.locateStructure", "options.voxelmap.seedmapper.locateStructure", host, parent -> new GuiSeedMapperLocator(parent, GuiSeedMapperLocator.Mode.STRUCTURE)),
                         openScreen("seedmapper.locateBiome", "options.voxelmap.seedmapper.locateBiome", host, parent -> new GuiSeedMapperLocator(parent, GuiSeedMapperLocator.Mode.BIOME)),
                         openScreen("seedmapper.locateLoot", "options.voxelmap.seedmapper.locateLoot", host, parent -> new GuiSeedMapperLocator(parent, GuiSeedMapperLocator.Mode.LOOT)),

@@ -792,9 +792,16 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
             return;
         }
         gearFilterInput.setValue("set");
-        statusText = "Max diamond set selected; press Locate or Until Found.";
+        statusText = "Max diamond set selected (quality " + configuredGearQuality()
+                + "); press Locate or Until Found. Add quality <n> here to change it.";
         statusColor = 0xFFAAAAAA;
         updateButtons();
+    }
+
+    /** The saved default for how many of a slot's enchantments a set search counts as found. */
+    private int configuredGearQuality() {
+        return Math.max(1, Math.min(5,
+                VoxelConstants.getVoxelMapInstance().getSeedMapperOptions().gearScanQuality));
     }
 
     private void cancelGearScan() {
