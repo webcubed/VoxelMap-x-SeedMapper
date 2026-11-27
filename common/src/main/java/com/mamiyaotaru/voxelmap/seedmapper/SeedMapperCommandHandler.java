@@ -927,14 +927,14 @@ public final class SeedMapperCommandHandler {
 
     private record GearScanArgs(String item, List<SeedMapperGearScanService.EnchantRequirement> with,
                                 List<SeedMapperGearScanService.EnchantRequirement> without, boolean exact,
-                                int radius, int limit, boolean untilFound) {
+                                int radius, int limit, boolean untilFound, int quality) {
     }
 
     /** Everything one gear scan needs, kept so a result can be reported the way it was asked for. */
     public record GearReport(boolean setMode, String queryLabel, String structureLabel, List<String> labels,
                              List<SeedMapperGearScanService.Query> queries, long seed, int mcVersion,
                              int dimension, List<Integer> structureIds, int centerX, int centerZ,
-                             int requestedRadius, boolean untilFound, int limitPerQuery) {
+                             int requestedRadius, boolean untilFound, int limitPerQuery, int quality) {
     }
 
     /** Receives scan updates; the handler calls these on the client thread. */
@@ -961,6 +961,8 @@ public final class SeedMapperCommandHandler {
 
     /** An expanding search starts here and doubles until it finds something or hits its limit. */
     private static final int GEAR_START_RADIUS = 2048;
+    /** How many of a slot's enchantments count as "found" when no {@code quality} was given. */
+    private static final int GEAR_DEFAULT_QUALITY = 3;
 
     /** Asks the running gear scan, if any, to stop after its current region. */
     public static void cancelGearScan() {
@@ -1013,8 +1015,11 @@ public final class SeedMapperCommandHandler {
         boolean setMode = tokens.getFirst().equalsIgnoreCase("set");
         GearScanArgs parsed = parseGearArgs(setMode ? tokens.subList(1, tokens.size()) : tokens, !setMode);
         if (setMode && (parsed.item() != null || !parsed.with().isEmpty() || !parsed.without().isEmpty() || parsed.exact())) {
-            throw new IllegalArgumentException("set mode only takes radius, limit and until_found; "
+            throw new IllegalArgumentException("set mode only takes radius, limit, quality and until_found; "
                     + "to filter one item use <item> with ... instead");
+        }
+        if (!setMode && parsed.quality() > 0) {
+            throw new IllegalArgumentException("quality only applies to set mode, which ranks whole pieces");
         }
         List<SeedMapperGearScanService.Query> queries;
         List<String> labels;
@@ -1053,10 +1058,13 @@ public final class SeedMapperCommandHandler {
         if (structureIds.isEmpty()) {
             throw new IllegalStateException("No structure with predictable loot exists in this dimension.");
         }
+        int quality = selection.parsed().quality() > 0
+                ? Math.min(selection.parsed().quality(), 10)
+                : GEAR_DEFAULT_QUALITY;
         return new GearReport(selection.setMode(), selection.queryLabel(), describeGearStructures(structureIds),
                 selection.labels(), selection.queries(), seed, mcVersion, dimension, structureIds,
                 fromX != null ? fromX : commandX(), fromZ != null ? fromZ : commandZ(),
-                clampGearRadius(maxRadius), untilFound, clampGearLimit(selection.parsed().limit()));
+                clampGearRadius(maxRadius), untilFound, clampGearLimit(selection.parsed().limit()), quality);
     }
 
     private static int clampGearRadius(int radius) {
@@ -1079,7 +1087,8 @@ public final class SeedMapperCommandHandler {
             send("Example: /seedmap locate gear diamond_chestplate with protection 4 with mending * with unbreaking 3 without binding_curse * exactly");
             send("Levels may be a number, a range like 3..5, or * for any. Use * as the item to match any item.");
             send("Or: /seedmap locate gear set [radius <blocks>] to rank the best piece of a max diamond set in one pass.");
-            send("until_found starts at 2048 blocks and doubles up to radius, stopping at the first ring that finds a match (in set mode: every slot has a piece with at least 3 of its listed enchantments).");
+            send("until_found starts at 2048 blocks and doubles up to radius, stopping at the first ring that finds a match.");
+            send("In set mode a slot counts as found with `quality <n>` of its listed enchantments (default 3), for example: set until_found quality 4 radius 32768.");
             return;
         }
         if (tokens.size() == 1 && tokens.getFirst().equalsIgnoreCase("cancel")) {
@@ -1207,9 +1216,8 @@ public final class SeedMapperCommandHandler {
                 break;
             }
             // A single exact item is found when a candidate matches every clause. A set is found
-            // when every slot has a piece with at least the first few of its ideal enchantments:
-            // demanding all of them on armour (thorns, soul speed, swift sneak) would never stop.
-            int minimumCoverage = report.setMode() ? 3 : Integer.MAX_VALUE;
+            // when every slot has a piece with at least `quality` of its listed enchantments.
+            int minimumCoverage = report.setMode() ? report.quality() : Integer.MAX_VALUE;
             if (SeedMapperGearScanService.allQueriesCovered(step, report.queries(), minimumCoverage)) {
                 break;
             }
@@ -1230,6 +1238,7 @@ public final class SeedMapperCommandHandler {
         boolean untilFound = false;
         int radius = -1;
         int limit = -1;
+        int quality = -1;
         List<SeedMapperGearScanService.EnchantRequirement> with = new ArrayList<>();
         List<SeedMapperGearScanService.EnchantRequirement> without = new ArrayList<>();
 
@@ -1247,6 +1256,12 @@ public final class SeedMapperCommandHandler {
                         throw new IllegalArgumentException("limit needs a count");
                     }
                     limit = parseGearNumber(tokens.get(++i), "limit");
+                }
+                case "quality" -> {
+                    if (i + 1 >= tokens.size()) {
+                        throw new IllegalArgumentException("quality needs a number, for example quality 4");
+                    }
+                    quality = parseGearNumber(tokens.get(++i), "quality");
                 }
                 case "with", "without" -> {
                     if (i + 2 >= tokens.size()) {
@@ -1275,7 +1290,7 @@ public final class SeedMapperCommandHandler {
         if (item == null && itemRequired) {
             throw new IllegalArgumentException("an item is required, for example diamond_chestplate, chestplate, or * for any item");
         }
-        return new GearScanArgs(item, List.copyOf(with), List.copyOf(without), exact, radius, limit, untilFound);
+        return new GearScanArgs(item, List.copyOf(with), List.copyOf(without), exact, radius, limit, untilFound, quality);
     }
 
     private static int parseGearNumber(String token, String what) {
@@ -1337,23 +1352,16 @@ public final class SeedMapperCommandHandler {
         StringBuilder text = new StringBuilder(parsed.item() == null ? "any item" : parsed.item());
         for (SeedMapperGearScanService.EnchantRequirement requirement : parsed.with()) {
             text.append(" with ").append(requirement.enchantment()).append(' ')
-                    .append(describeGearLevel(requirement.level()));
+                    .append(SeedMapperGearScanService.describeLevel(requirement.level()));
         }
         for (SeedMapperGearScanService.EnchantRequirement requirement : parsed.without()) {
             text.append(" without ").append(requirement.enchantment()).append(' ')
-                    .append(describeGearLevel(requirement.level()));
+                    .append(SeedMapperGearScanService.describeLevel(requirement.level()));
         }
         if (parsed.exact()) {
             text.append(" exactly");
         }
         return text.toString();
-    }
-
-    private static String describeGearLevel(SeedMapperGearScanService.LevelRange range) {
-        if (range.max() == Integer.MAX_VALUE) {
-            return range.min() <= 1 ? "*" : range.min() + "..*";
-        }
-        return range.min() == range.max() ? Integer.toString(range.min()) : range.min() + ".." + range.max();
     }
 
     private static void reportGearScan(GearScanOutcome outcome) {
@@ -1373,8 +1381,9 @@ public final class SeedMapperCommandHandler {
                 ? " (radius reduced to stay within the scan budget)"
                 : "";
         if (report.untilFound()) {
+            String qualityNote = report.setMode() ? ", quality " + report.quality() + " per slot" : "";
             send("Searched widening rings out to " + result.radius() + " blocks" + radiusNote
-                    + " (" + scanned + ").");
+                    + " (" + scanned + qualityNote + ").");
         }
         if (report.setMode()) {
             reportGearSet(report, result, scanned, radiusNote);
@@ -1451,14 +1460,18 @@ public final class SeedMapperCommandHandler {
     }
 
     /**
-     * How many of a query's listed enchantments a candidate has, as {@code 3/4}, or null when the
-     * query lists none (a plain item search). The score stores the matched clause count in its
-     * thousands, so this is exact rather than a re-check.
+     * How many of a query's listed enchantments a candidate has, as {@code 3/4, missing thorns 3},
+     * or null when the query lists none (a plain item search).
      */
     private static String describeGearCoverage(SeedMapperGearScanService.Candidate candidate,
                                                SeedMapperGearScanService.Query query) {
         int total = query.required().size();
-        return total == 0 ? null : (candidate.score() / 1000) + "/" + total;
+        if (total == 0) {
+            return null;
+        }
+        List<String> missing = SeedMapperGearScanService.missingEnchantments(query, candidate.item());
+        return (candidate.score() / 1000) + "/" + total
+                + (missing.isEmpty() ? "" : ", missing " + String.join(", ", missing));
     }
 
     private static String describeGearCandidate(SeedMapperGearScanService.Candidate candidate, int centerX, int centerZ) {

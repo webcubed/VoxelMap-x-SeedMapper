@@ -90,6 +90,22 @@ class SeedMapperGearScanServiceTest {
     }
 
     @Test
+    void missingEnchantmentsNamesTheClausesThatAreNotMet() {
+        Query boots = queryFor("diamond_boots");
+
+        GearItem almost = item("diamond_boots", "protection", 4, "unbreaking", 3, "mending", 1, "depth_strider", 3);
+        assertEquals(List.of("feather_falling 4"), SeedMapperGearScanService.missingEnchantments(boots, almost));
+
+        GearItem lowLevel = item("diamond_boots", "protection", 4, "unbreaking", 3, "mending", 1,
+                "depth_strider", 3, "feather_falling", 3);
+        assertEquals(List.of("feather_falling 4"), SeedMapperGearScanService.missingEnchantments(boots, lowLevel));
+
+        GearItem full = item("diamond_boots", "protection", 4, "unbreaking", 3, "mending", 1,
+                "depth_strider", 3, "feather_falling", 4);
+        assertTrue(SeedMapperGearScanService.missingEnchantments(boots, full).isEmpty());
+    }
+
+    @Test
     void maxSetOnlyListsEnchantmentsEndCitiesActuallyRoll() {
         // Sampled end city loot: chestplate thorns tops out at II, and swift sneak and soul speed
         // never appear at all, so a set that asks for them could never be completed there.

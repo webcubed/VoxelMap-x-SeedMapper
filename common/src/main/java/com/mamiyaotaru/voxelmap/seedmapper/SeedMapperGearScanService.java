@@ -621,6 +621,34 @@ public final class SeedMapperGearScanService {
         }
     }
 
+    /** Formats a level range the way the commands write it: {@code *}, {@code 3}, {@code 3..5}, {@code 2..*}. */
+    public static String describeLevel(LevelRange range) {
+        if (range.max() == Integer.MAX_VALUE) {
+            return range.min() <= 1 ? "*" : range.min() + "..*";
+        }
+        return range.min() == range.max() ? Integer.toString(range.min()) : range.min() + ".." + range.max();
+    }
+
+    /** Formats one clause for a report, e.g. {@code thorns 3}, or {@code mending} when any level counts. */
+    public static String describeRequirement(EnchantRequirement requirement) {
+        String level = describeLevel(requirement.level());
+        return level.equals("*") ? requirement.enchantment() : requirement.enchantment() + " " + level;
+    }
+
+    /**
+     * The clauses of {@code query} that {@code item} does not satisfy, in the order the query lists
+     * them, and empty when the item has every listed enchantment.
+     */
+    public static List<String> missingEnchantments(Query query, GearItem item) {
+        List<String> missing = new ArrayList<>();
+        for (EnchantRequirement requirement : query.required()) {
+            if (!requirement.level().matches(item.levelOf(requirement.enchantment()))) {
+                missing.add(describeRequirement(requirement));
+            }
+        }
+        return List.copyOf(missing);
+    }
+
     /**
      * Combines the per-ring results of an expanding search into one result.
      *
