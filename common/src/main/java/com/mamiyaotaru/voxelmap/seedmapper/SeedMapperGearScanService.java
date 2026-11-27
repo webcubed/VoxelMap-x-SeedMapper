@@ -656,25 +656,14 @@ public final class SeedMapperGearScanService {
         return new ScanResult(List.copyOf(merged), matchCounts, structures, chests, radius, elapsedMs, cancelled);
     }
 
-    /** True when every query has at least one candidate. */
-    public static boolean allQueriesFound(ScanResult result) {
-        if (result.matches().isEmpty()) {
-            return false;
-        }
-        for (List<Candidate> candidates : result.matches()) {
-            if (candidates.isEmpty()) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     /**
-     * True when every query has a candidate that covers all of its {@code with} clauses.
+     * True when every query has a candidate covering at least {@code minimumCoverage} of its
+     * {@code with} clauses (or all of them, if it has fewer).
      *
-     * <p>This is the stop condition of an expanding search. For an exact query it is the same as
-     * {@link #allQueriesFound}, but a set query only ranks pieces, so "found" has to mean a piece
-     * with every listed enchantment rather than any diamond piece of that kind.</p>
+     * <p>This is the stop condition of an expanding search. An exact query already only matches
+     * stacks with every clause, so there it means "found"; a set query only ranks pieces, so
+     * "found" has to mean a piece with enough of the listed enchantments rather than any diamond
+     * piece of that kind.</p>
      */
     public static boolean allQueriesCovered(ScanResult result, List<Query> queries, int minimumCoverage) {
         if (result.matches().size() < queries.size()) {

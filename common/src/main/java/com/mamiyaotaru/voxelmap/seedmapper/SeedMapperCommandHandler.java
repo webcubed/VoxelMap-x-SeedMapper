@@ -952,10 +952,6 @@ public final class SeedMapperCommandHandler {
         public boolean ok() {
             return this.result != null;
         }
-
-        public boolean cancelled() {
-            return this.result != null && this.result.cancelled();
-        }
     }
 
     /** One item filter or the max-set slots, parsed from the text a player typed. */
@@ -965,10 +961,6 @@ public final class SeedMapperCommandHandler {
 
     /** An expanding search starts here and doubles until it finds something or hits its limit. */
     private static final int GEAR_START_RADIUS = 2048;
-
-    public static boolean isGearScanRunning() {
-        return GEAR_SCAN_RUNNING.get();
-    }
 
     /** Asks the running gear scan, if any, to stop after its current region. */
     public static void cancelGearScan() {
