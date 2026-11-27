@@ -1403,7 +1403,9 @@ public final class SeedMapperCommandHandler {
             }
             found++;
             SeedMapperGearScanService.Candidate best = candidates.getFirst();
-            send("  " + label + ": " + describeGearCandidate(best, report.centerX(), report.centerZ())
+            String coverage = describeGearCoverage(best, report.queries().get(slotIndex));
+            send("  " + label + (coverage == null ? "" : " (" + coverage + ")") + ": "
+                    + describeGearCandidate(best, report.centerX(), report.centerZ())
                     + " - " + describeGearEnchantments(best.item()));
         }
         if (!missing.isEmpty()) {
@@ -1432,10 +1434,12 @@ public final class SeedMapperCommandHandler {
                 + result.radius() + " blocks" + radiusNote + " (" + scanned + ").");
         for (int i = 0; i < candidates.size(); i++) {
             SeedMapperGearScanService.Candidate candidate = candidates.get(i);
+            String coverage = describeGearCoverage(candidate, report.queries().getFirst());
             String prefix = i == 0 ? "Nearest: " : (i + 1) + ". ";
             send(prefix + describeGearCandidate(candidate, report.centerX(), report.centerZ())
                     + (candidate.item().count() > 1 ? " x" + candidate.item().count() : "")
-                    + " - " + describeGearEnchantments(candidate.item()));
+                    + " - " + describeGearEnchantments(candidate.item())
+                    + (coverage == null ? "" : " (" + coverage + ")"));
         }
         if (total > candidates.size()) {
             send("(" + (total - candidates.size()) + " more matched; use limit "
@@ -1444,6 +1448,17 @@ public final class SeedMapperCommandHandler {
 
         SeedMapperGearScanService.Candidate nearest = candidates.getFirst();
         highlightLocation("loot:" + report.labels().getFirst(), nearest.structureX(), nearest.structureZ());
+    }
+
+    /**
+     * How many of a query's listed enchantments a candidate has, as {@code 3/4}, or null when the
+     * query lists none (a plain item search). The score stores the matched clause count in its
+     * thousands, so this is exact rather than a re-check.
+     */
+    private static String describeGearCoverage(SeedMapperGearScanService.Candidate candidate,
+                                               SeedMapperGearScanService.Query query) {
+        int total = query.required().size();
+        return total == 0 ? null : (candidate.score() / 1000) + "/" + total;
     }
 
     private static String describeGearCandidate(SeedMapperGearScanService.Candidate candidate, int centerX, int centerZ) {

@@ -90,6 +90,23 @@ class SeedMapperGearScanServiceTest {
     }
 
     @Test
+    void maxSetOnlyListsEnchantmentsEndCitiesActuallyRoll() {
+        // Sampled end city loot: chestplate thorns tops out at II, and swift sneak and soul speed
+        // never appear at all, so a set that asks for them could never be completed there.
+        List<String> impossible = List.of("thorns", "swift_sneak", "soul_speed");
+        for (Query query : SeedMapperGearScanService.maxSetQueries()) {
+            for (EnchantRequirement requirement : query.required()) {
+                assertFalse(impossible.contains(requirement.enchantment()),
+                        query.item() + " must not ask for " + requirement.enchantment());
+            }
+        }
+
+        assertEquals(3, queryFor("diamond_chestplate").required().size());
+        assertEquals(3, queryFor("diamond_leggings").required().size());
+        assertEquals(5, queryFor("diamond_boots").required().size());
+    }
+
+    @Test
     void swordQueryRejectsFireAspectAndKnockback() {
         Query sword = SeedMapperGearScanService.maxSetQueries().stream()
                 .filter(query -> query.item().equals("diamond_sword"))
@@ -123,6 +140,13 @@ class SeedMapperGearScanServiceTest {
         assertTrue(SeedMapperGearScanService.allQueriesCovered(
                 result(1, candidate(1, 0, 4)), queries, Integer.MAX_VALUE));
         assertFalse(SeedMapperGearScanService.allQueriesCovered(result(1), queries, Integer.MAX_VALUE));
+    }
+
+    private static Query queryFor(String item) {
+        return SeedMapperGearScanService.maxSetQueries().stream()
+                .filter(query -> query.item().equals(item))
+                .findFirst()
+                .orElseThrow();
     }
 
     private static ScanResult result(int queryCount, Candidate... candidates) {

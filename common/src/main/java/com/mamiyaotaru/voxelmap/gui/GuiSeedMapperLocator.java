@@ -727,9 +727,11 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
         for (int queryIndex = 0; queryIndex < result.matches().size(); queryIndex++) {
             List<SeedMapperGearScanService.Candidate> candidates = result.matches().get(queryIndex);
             String label = queryIndex < report.labels().size() ? report.labels().get(queryIndex) : "item";
+            int listed = queryIndex < report.queries().size() ? report.queries().get(queryIndex).required().size() : 0;
             for (int i = 0; i < Math.min(perQuery, candidates.size()); i++) {
                 SeedMapperGearScanService.Candidate candidate = candidates.get(i);
-                rows.add(new GearRow(label, gearRowText(label, candidate), candidate));
+                String coverage = listed == 0 ? "" : (candidate.score() / 1000) + "/" + listed;
+                rows.add(new GearRow(label, coverage, gearRowText(label, coverage, candidate), candidate));
             }
         }
         gearRows = List.copyOf(rows);
@@ -750,10 +752,11 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
         applyGearRow(rows.getFirst());
     }
 
-    private String gearRowText(String label, SeedMapperGearScanService.Candidate candidate) {
+    private String gearRowText(String label, String coverage, SeedMapperGearScanService.Candidate candidate) {
         int dx = candidate.structureX() - currentFromX();
         int dz = candidate.structureZ() - currentFromZ();
         return candidate.distance() + "m " + direction(dx, dz) + "  " + label
+                + (coverage.isEmpty() ? "" : " " + coverage)
                 + " (" + candidate.structure().replace('_', ' ') + ")";
     }
 
@@ -762,8 +765,9 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
         gearSelectedLabel = row.label();
         locateResult = new SeedMapperCommandHandler.LocateResult(row.label(), candidate.structureX(), candidate.structureZ());
         resultText = row.text();
-        statusText = "chest " + candidate.chestX() + ", " + candidate.chestZ() + " | "
-                + SeedMapperCommandHandler.gearItemSummary(candidate.item());
+        statusText = "chest " + candidate.chestX() + ", " + candidate.chestZ()
+                + (row.coverage().isEmpty() ? "" : " | " + row.coverage())
+                + " | " + SeedMapperCommandHandler.gearItemSummary(candidate.item());
         statusColor = 0xFF8FE38F;
         updateButtons();
     }
@@ -822,7 +826,8 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
     }
 
     /** One clickable scan result: the text shown in the list plus what it points at. */
-    private record GearRow(String label, String text, SeedMapperGearScanService.Candidate candidate) {
+    private record GearRow(String label, String coverage, String text,
+                           SeedMapperGearScanService.Candidate candidate) {
     }
 
     private static class GearResultList extends AbstractSelectionList<GearResultList.GearItem> {

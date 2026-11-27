@@ -227,18 +227,22 @@ public final class SeedMapperGearScanService {
      * finds the best piece of every kind in one pass.
      */
     /**
-     * The pieces of a max diamond set. No scanned loot table generates a diamond axe (end city and
-     * bastion loot never rolls one), so there is no axe slot: the sword and spear cover melee.
+     * The pieces of a max diamond set, listing only enchantments these structures actually roll.
+     *
+     * <p>Sampled end city loot never puts thorns above II on a chestplate, and never puts swift
+     * sneak or soul speed on anything (those come from ancient cities and bastions), so asking for
+     * them would leave a slot permanently short of its maximum. No scanned loot table rolls a
+     * diamond axe either, so there is no axe slot: the sword and spear cover melee.</p>
      */
     private static final List<GearSlot> MAX_SET_SLOTS = List.of(
             slot("diamond_helmet", "helmet",
                     "protection 4, unbreaking 3, mending *, respiration 3, aqua_affinity *"),
             slot("diamond_chestplate", "chestplate",
-                    "protection 4, unbreaking 3, mending *, thorns 3"),
+                    "protection 4, unbreaking 3, mending *"),
             slot("diamond_leggings", "leggings",
-                    "protection 4, unbreaking 3, mending *, swift_sneak 3"),
+                    "protection 4, unbreaking 3, mending *"),
             slot("diamond_boots", "boots",
-                    "protection 4, unbreaking 3, mending *, feather_falling 4, depth_strider 3, soul_speed 3"),
+                    "protection 4, unbreaking 3, mending *, feather_falling 4, depth_strider 3"),
             // A maxed sword is usually wanted without fire aspect (it cooks drops) and without
             // knockback (it pushes mobs out of reach), so those are excluded, not merely unranked.
             slot("diamond_sword", "sword",
