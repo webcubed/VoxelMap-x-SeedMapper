@@ -6,6 +6,7 @@ import com.mamiyaotaru.voxelmap.gui.overridden.GuiScreenMinimap;
 import com.mamiyaotaru.voxelmap.seedmapper.SeedMapperCommandHandler;
 import com.mamiyaotaru.voxelmap.seedmapper.SeedMapperCompat;
 import com.mamiyaotaru.voxelmap.seedmapper.SeedMapperFeature;
+import com.mamiyaotaru.voxelmap.seedmapper.SeedMapperGearScanService;
 import com.mamiyaotaru.voxelmap.seedmapper.SeedMapperLootService;
 import com.mamiyaotaru.voxelmap.seedmapper.SeedMapperSettingsManager;
 import com.mamiyaotaru.voxelmap.util.DimensionContainer;
@@ -37,7 +38,8 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
     public enum Mode {
         STRUCTURE("Locate Structure"),
         BIOME("Locate Biome"),
-        LOOT("Locate Loot");
+        LOOT("Locate Loot"),
+        GEAR("Locate Gear");
 
         private final String title;
 
@@ -69,6 +71,16 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
     private EditBox fromZInput;
     private EditBox lootQueryInput;
     private EditBox lootAmountInput;
+    private EditBox gearFilterInput;
+    private EditBox gearRadiusInput;
+    private Button untilFoundButton;
+    private Button cancelGearButton;
+    private Button maxSetButton;
+    private GearResultList gearList;
+    private List<GearRow> gearRows = List.of();
+    private boolean gearScanActive;
+    private String gearSelectedLabel = "item";
+    private String gearStatsText = "";
     private int buttonY;
     private int fromY;
     private int resultY;
@@ -89,7 +101,22 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
             case STRUCTURE -> SeedMapperCommandHandler.getStructureQueries();
             case BIOME -> SeedMapperCommandHandler.getBiomeQueries();
             case LOOT -> getLootQueries();
+            case GEAR -> List.of();
         };
+
+        if (mode == Mode.GEAR) {
+            int left = listX();
+            gearFilterInput = new EditBox(font, left, searchY(), 220, 20, Component.literal("Gear filter"));
+            gearFilterInput.setMaxLength(200);
+            gearFilterInput.setHint(Component.literal("diamond_chestplate with protection 4 ..."));
+            addRenderableWidget(gearFilterInput);
+
+            gearRadiusInput = new EditBox(font, left + 228, searchY(), 72, 20, Component.literal("Radius"));
+            gearRadiusInput.setMaxLength(6);
+            gearRadiusInput.setValue(Integer.toString(defaultGearRadius()));
+            gearRadiusInput.setHint(Component.literal("Radius"));
+            addRenderableWidget(gearRadiusInput);
+        }
 
         if (mode == Mode.LOOT) {
             int left = listX();
@@ -105,14 +132,18 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
             addRenderableWidget(lootAmountInput);
         }
 
-        if (mode == Mode.LOOT) {
-            visiblePrimaryQueries = List.of();
-        }
-        rebuildList(mode == Mode.LOOT ? visiblePrimaryQueries : allQueries);
-        if (!(mode == Mode.LOOT ? visiblePrimaryQueries : allQueries).isEmpty()) {
-            setSelectedQuery((mode == Mode.LOOT ? visiblePrimaryQueries : allQueries).getFirst());
+        if (mode == Mode.GEAR) {
+            rebuildGearList(List.of());
+        } else {
             if (mode == Mode.LOOT) {
-                rebuildVariantListForSelectedItem();
+                visiblePrimaryQueries = List.of();
+            }
+            rebuildList(mode == Mode.LOOT ? visiblePrimaryQueries : allQueries);
+            if (!(mode == Mode.LOOT ? visiblePrimaryQueries : allQueries).isEmpty()) {
+                setSelectedQuery((mode == Mode.LOOT ? visiblePrimaryQueries : allQueries).getFirst());
+                if (mode == Mode.LOOT) {
+                    rebuildVariantListForSelectedItem();
+                }
             }
         }
 
@@ -123,18 +154,44 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
         int waypointWidth = 82;
         int highlightWidth = 88;
 
-        locateButton = addRenderableWidget(Button.builder(Component.literal("Locate"), button -> locateSelected())
-                .bounds(left, buttonY, locateWidth, 20)
-                .build());
-        copyButton = addRenderableWidget(Button.builder(Component.literal("Copy"), button -> copyResult())
-                .bounds(left + locateWidth + buttonGap, buttonY, copyWidth, 20)
-                .build());
-        addWaypointButton = addRenderableWidget(Button.builder(Component.literal("Add Waypoint"), button -> addWaypoint())
-                .bounds(left + locateWidth + buttonGap + copyWidth + buttonGap, buttonY, waypointWidth, 20)
-                .build());
-        addHighlightButton = addRenderableWidget(Button.builder(Component.literal("Add Highlight"), button -> addHighlight())
-                .bounds(left + locateWidth + buttonGap + copyWidth + buttonGap + waypointWidth + buttonGap, buttonY, highlightWidth, 20)
-                .build());
+        if (mode == Mode.GEAR) {
+            locateButton = addRenderableWidget(Button.builder(Component.literal("Locate"), button -> startGearScan(false))
+                    .bounds(left, buttonY, 70, 20)
+                    .build());
+            untilFoundButton = addRenderableWidget(Button.builder(Component.literal("Until Found"), button -> startGearScan(true))
+                    .bounds(left + 74, buttonY, 100, 20)
+                    .build());
+            cancelGearButton = addRenderableWidget(Button.builder(Component.literal("Cancel"), button -> cancelGearScan())
+                    .bounds(left + 178, buttonY, 60, 20)
+                    .build());
+            maxSetButton = addRenderableWidget(Button.builder(Component.literal("Max Set"), button -> applyMaxSetFilter())
+                    .bounds(left + 242, buttonY, 58, 20)
+                    .build());
+
+            int secondRow = buttonY + 24;
+            copyButton = addRenderableWidget(Button.builder(Component.literal("Copy"), button -> copyResult())
+                    .bounds(left, secondRow, 70, 20)
+                    .build());
+            addWaypointButton = addRenderableWidget(Button.builder(Component.literal("Add Waypoint"), button -> addWaypoint())
+                    .bounds(left + 76, secondRow, 100, 20)
+                    .build());
+            addHighlightButton = addRenderableWidget(Button.builder(Component.literal("Add Highlight"), button -> addHighlight())
+                    .bounds(left + 182, secondRow, 118, 20)
+                    .build());
+        } else {
+            locateButton = addRenderableWidget(Button.builder(Component.literal("Locate"), button -> locateSelected())
+                    .bounds(left, buttonY, locateWidth, 20)
+                    .build());
+            copyButton = addRenderableWidget(Button.builder(Component.literal("Copy"), button -> copyResult())
+                    .bounds(left + locateWidth + buttonGap, buttonY, copyWidth, 20)
+                    .build());
+            addWaypointButton = addRenderableWidget(Button.builder(Component.literal("Add Waypoint"), button -> addWaypoint())
+                    .bounds(left + locateWidth + buttonGap + copyWidth + buttonGap, buttonY, waypointWidth, 20)
+                    .build());
+            addHighlightButton = addRenderableWidget(Button.builder(Component.literal("Add Highlight"), button -> addHighlight())
+                    .bounds(left + locateWidth + buttonGap + copyWidth + buttonGap + waypointWidth + buttonGap, buttonY, highlightWidth, 20)
+                    .build());
+        }
 
         fromXInput = new EditBox(font, left + 138, fromY, 54, 20, Component.literal("X"));
         fromXInput.setMaxLength(12);
@@ -189,6 +246,7 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
             case STRUCTURE -> SeedMapperCommandHandler.locateStructureByQuery(selectedQuery, 32768, fromX, fromZ);
             case BIOME -> SeedMapperCommandHandler.locateBiomeByQuery(selectedQuery, 8192, fromX, fromZ);
             case LOOT -> SeedMapperCommandHandler.locateLootByQuery(lootQuery, parseLootAmount(), 32768, fromX, fromZ);
+            case GEAR -> null;
         };
 
         if (locateResult == null) {
@@ -327,6 +385,7 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
             case STRUCTURE -> displayStructureName(selectedQuery);
             case BIOME -> "Biome: " + selectedQuery;
             case LOOT -> "Loot: " + selectedQuery;
+            case GEAR -> "Gear: " + (gearSelectedLabel == null || gearSelectedLabel.isBlank() ? "item" : gearSelectedLabel);
         };
     }
 
@@ -340,9 +399,17 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
     }
 
     private void updateButtons() {
-        boolean hasSelection = mode == Mode.LOOT ? !getActiveLootQuery().isBlank() : !selectedQuery.isBlank();
+        boolean hasSelection = switch (mode) {
+            case LOOT -> !getActiveLootQuery().isBlank();
+            case GEAR -> gearFilterInput != null && gearFilterInput.getValue() != null
+                    && !gearFilterInput.getValue().isBlank();
+            default -> !selectedQuery.isBlank();
+        };
         boolean hasResult = locateResult != null;
-        if (locateButton != null) locateButton.active = hasSelection;
+        if (locateButton != null) locateButton.active = hasSelection && !gearScanActive;
+        if (untilFoundButton != null) untilFoundButton.active = hasSelection && !gearScanActive;
+        if (cancelGearButton != null) cancelGearButton.active = gearScanActive;
+        if (maxSetButton != null) maxSetButton.active = !gearScanActive;
         if (copyButton != null) copyButton.active = hasResult;
         if (addWaypointButton != null) addWaypointButton.active = hasResult;
         if (addHighlightButton != null) addHighlightButton.active = hasResult;
@@ -499,6 +566,10 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
                 }
             }
         }
+        if (mode == Mode.GEAR && gearFilterInput != null) {
+            String current = gearFilterInput.getValue() == null ? "" : gearFilterInput.getValue().trim();
+            selectedText = current.isBlank() ? "set (max diamond set)" : current;
+        }
         graphics.centeredText(getFont(), Component.literal("Selected: " + (selectedText.isBlank() ? "-" : selectedText)), width / 2, selectedY(), 0xFFFFFFFF);
         if (mode == Mode.LOOT && variantList != null) {
             graphics.text(getFont(), Component.literal("Variant (item / item+enchant):"), listX(), variantLabelY(), 0xFFFFFFFF);
@@ -512,11 +583,18 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
         if (!statusText.isBlank()) {
             graphics.centeredText(getFont(), Component.literal(statusText), width / 2, resultY + 12, statusColor);
         }
+        if (!gearStatsText.isBlank()) {
+            graphics.centeredText(getFont(), Component.literal(gearStatsText), width / 2, resultY + 24, 0xFFAAAAAA);
+        }
         super.extractRenderState(graphics, mouseX, mouseY, delta);
     }
 
     @Override
     public void onClose() {
+        // Leaving the screen while a scan runs would leave its results nowhere to go, so stop it.
+        if (mode == Mode.GEAR && gearScanActive) {
+            SeedMapperCommandHandler.cancelGearScan();
+        }
         super.onClose();
     }
 
@@ -561,24 +639,249 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
         }
     }
 
-    private int panelTop() { return mode == Mode.LOOT ? height / 2 - 170 : height / 2 - 144; }
+    private int panelTop() {
+        return mode == Mode.LOOT ? height / 2 - 170 : mode == Mode.GEAR ? height / 2 - 160 : height / 2 - 144;
+    }
     private int titleY() { return panelTop(); }
     private int selectedY() { return panelTop() + (mode == Mode.LOOT ? 52 : 18); }
     private int searchY() { return panelTop() + 30; }
     private int listX() { return width / 2 - 150; }
-    private int listY() { return panelTop() + (mode == Mode.LOOT ? 64 : 30); }
+    private int listY() { return panelTop() + (mode == Mode.LOOT ? 64 : mode == Mode.GEAR ? 56 : 30); }
     private int listWidth() { return LIST_WIDTH; }
     private int rowHeight() { return LIST_ROW_HEIGHT; }
-    private int visibleRows() { return mode == Mode.LOOT ? 6 : 8; }
+    private int visibleRows() { return mode == Mode.LOOT ? 6 : mode == Mode.GEAR ? 6 : 8; }
     private int listHeight() { return rowHeight() * visibleRows(); }
     private int variantLabelY() { return listY() + listHeight() + 8; }
     private int variantY() { return variantLabelY() + 10; }
     private int variantWidth() { return listWidth(); }
     private int variantHeight() { return VARIANT_ROW_HEIGHT * VARIANT_VISIBLE_ROWS; }
-    private int statusY() { return mode == Mode.LOOT ? variantY() + variantHeight() + 12 : listY() + listHeight() + 20; }
+    private int statusY() {
+        if (mode == Mode.LOOT) return variantY() + variantHeight() + 12;
+        return listY() + listHeight() + (mode == Mode.GEAR ? 16 : 20);
+    }
     private int fromY() { return statusY() + 34; }
     private int actionsY() { return fromY() + 28; }
-    private int doneY() { return actionsY() + 24; }
+    private int doneY() { return mode == Mode.GEAR ? actionsY() + 48 : actionsY() + 24; }
+
+    private void startGearScan(boolean untilFound) {
+        if (gearScanActive || gearFilterInput == null) {
+            return;
+        }
+        String filter = gearFilterInput.getValue() == null ? "" : gearFilterInput.getValue().trim();
+        if (filter.isBlank()) {
+            statusText = "Type an item filter, or press Max Set.";
+            statusColor = 0xFFFFAA55;
+            return;
+        }
+
+        Integer fromX = parseOptionalInt(fromXInput.getValue());
+        Integer fromZ = parseOptionalInt(fromZInput.getValue());
+        gearScanActive = true;
+        gearRows = List.of();
+        rebuildGearList(List.of());
+        locateResult = null;
+        resultText = untilFound ? "Searching until found..." : "Scanning...";
+        statusText = "";
+        gearStatsText = "";
+        statusColor = 0xFFAAAAAA;
+        updateButtons();
+
+        SeedMapperCommandHandler.startGearScan(filter, parseGearRadius(), untilFound, fromX, fromZ,
+                new SeedMapperCommandHandler.GearScanListener() {
+                    @Override
+                    public void onProgress(String message) {
+                        statusText = message;
+                        statusColor = 0xFFAAAAAA;
+                    }
+
+                    @Override
+                    public void onFinished(SeedMapperCommandHandler.GearScanOutcome outcome) {
+                        applyGearOutcome(outcome);
+                    }
+                });
+    }
+
+    private void applyGearOutcome(SeedMapperCommandHandler.GearScanOutcome outcome) {
+        gearScanActive = false;
+        if (!outcome.ok()) {
+            resultText = outcome.error() == null ? "Scan failed" : outcome.error();
+            statusText = "";
+            statusColor = 0xFFFFAA55;
+            updateButtons();
+            return;
+        }
+
+        SeedMapperGearScanService.ScanResult result = outcome.result();
+        SeedMapperCommandHandler.GearReport report = outcome.report();
+        if (result.cancelled()) {
+            resultText = "Scan cancelled";
+            statusText = "";
+            gearStatsText = result.structures() + " structures, " + result.chests() + " chests";
+            statusColor = 0xFFFFAA55;
+            updateButtons();
+            return;
+        }
+
+        List<GearRow> rows = new ArrayList<>();
+        int perQuery = report.setMode() ? 3 : 12;
+        for (int queryIndex = 0; queryIndex < result.matches().size(); queryIndex++) {
+            List<SeedMapperGearScanService.Candidate> candidates = result.matches().get(queryIndex);
+            String label = queryIndex < report.labels().size() ? report.labels().get(queryIndex) : "item";
+            for (int i = 0; i < Math.min(perQuery, candidates.size()); i++) {
+                SeedMapperGearScanService.Candidate candidate = candidates.get(i);
+                rows.add(new GearRow(label, gearRowText(label, candidate), candidate));
+            }
+        }
+        gearRows = List.copyOf(rows);
+        rebuildGearList(gearRows);
+
+        String scanned = result.structures() + " structures, " + result.chests() + " chests, " + result.elapsedMs() + " ms";
+        if (rows.isEmpty()) {
+            resultText = "No match within " + result.radius() + " blocks";
+            statusText = "";
+            gearStatsText = scanned + " - try a bigger radius or a looser filter";
+            statusColor = 0xFFFFAA55;
+            updateButtons();
+            return;
+        }
+
+        gearStatsText = rows.size() + " candidates, " + scanned;
+        statusColor = 0xFF8FE38F;
+        applyGearRow(rows.getFirst());
+    }
+
+    private String gearRowText(String label, SeedMapperGearScanService.Candidate candidate) {
+        int dx = candidate.structureX() - currentFromX();
+        int dz = candidate.structureZ() - currentFromZ();
+        return candidate.distance() + "m " + direction(dx, dz) + "  " + label
+                + " (" + candidate.structure().replace('_', ' ') + ")";
+    }
+
+    private void applyGearRow(GearRow row) {
+        SeedMapperGearScanService.Candidate candidate = row.candidate();
+        gearSelectedLabel = row.label();
+        locateResult = new SeedMapperCommandHandler.LocateResult(row.label(), candidate.structureX(), candidate.structureZ());
+        resultText = row.text();
+        statusText = "chest " + candidate.chestX() + ", " + candidate.chestZ() + " | "
+                + SeedMapperCommandHandler.gearItemSummary(candidate.item());
+        statusColor = 0xFF8FE38F;
+        updateButtons();
+    }
+
+    private int currentFromX() {
+        Integer fromX = fromXInput == null ? null : parseOptionalInt(fromXInput.getValue());
+        return fromX != null ? fromX : GameVariableAccessShim.xCoord();
+    }
+
+    private int currentFromZ() {
+        Integer fromZ = fromZInput == null ? null : parseOptionalInt(fromZInput.getValue());
+        return fromZ != null ? fromZ : GameVariableAccessShim.zCoord();
+    }
+
+    private void applyMaxSetFilter() {
+        if (gearFilterInput == null) {
+            return;
+        }
+        gearFilterInput.setValue("set");
+        statusText = "Max diamond set selected; press Locate or Until Found.";
+        statusColor = 0xFFAAAAAA;
+        updateButtons();
+    }
+
+    private void cancelGearScan() {
+        if (!gearScanActive) {
+            return;
+        }
+        SeedMapperCommandHandler.cancelGearScan();
+        statusText = "Cancelling...";
+        statusColor = 0xFFFFAA55;
+    }
+
+    private int defaultGearRadius() {
+        int configured = VoxelConstants.getVoxelMapInstance().getSeedMapperOptions().gearScanMaxRadius;
+        return Math.max(256, Math.min(262_144, configured));
+    }
+
+    private int parseGearRadius() {
+        if (gearRadiusInput == null) {
+            return defaultGearRadius();
+        }
+        try {
+            return Math.max(256, Math.min(262_144, Integer.parseInt(gearRadiusInput.getValue().trim())));
+        } catch (NumberFormatException ignored) {
+            return defaultGearRadius();
+        }
+    }
+
+    private void rebuildGearList(List<GearRow> rows) {
+        if (gearList != null) {
+            removeWidget(gearList);
+        }
+        gearList = new GearResultList(this, rows, listX(), listY(), listWidth(), listHeight());
+        addRenderableWidget(gearList);
+    }
+
+    /** One clickable scan result: the text shown in the list plus what it points at. */
+    private record GearRow(String label, String text, SeedMapperGearScanService.Candidate candidate) {
+    }
+
+    private static class GearResultList extends AbstractSelectionList<GearResultList.GearItem> {
+        private final GuiSeedMapperLocator parent;
+
+        GearResultList(GuiSeedMapperLocator parent, List<GearRow> rows, int x, int top, int width, int height) {
+            super(VoxelConstants.getMinecraft(), width, height, top, LIST_ROW_HEIGHT);
+            this.parent = parent;
+            setX(x);
+            for (GearRow row : rows) {
+                addEntry(new GearItem(this, row));
+            }
+        }
+
+        @Override
+        public int getRowWidth() {
+            return Math.max(0, parent.listWidth() - 4);
+        }
+
+        @Override
+        protected int scrollBarX() {
+            return getX() + getWidth() - 6;
+        }
+
+        @Override
+        public void setSelected(GearItem entry) {
+            super.setSelected(entry);
+            if (entry != null) {
+                parent.applyGearRow(entry.row);
+            }
+        }
+
+        @Override
+        protected void updateWidgetNarration(NarrationElementOutput narrationElementOutput) {
+        }
+
+        private static class GearItem extends AbstractSelectionList.Entry<GearItem> {
+            private final GearResultList parent;
+            private final GearRow row;
+
+            GearItem(GearResultList parent, GearRow row) {
+                this.parent = parent;
+                this.row = row;
+            }
+
+            @Override
+            public void extractContent(GuiGraphicsExtractor graphics, int mouseX, int mouseY, boolean hovered, float tickDelta) {
+                int color = hovered ? 0xFFFFFFFF : 0xFFE0E0E0;
+                graphics.text(VoxelConstants.getMinecraft().font, row.text(), parent.getX() + 6, getY() + 5, color);
+            }
+
+            @Override
+            public boolean mouseClicked(MouseButtonEvent mouseButtonEvent, boolean doubleClick) {
+                if (mouseButtonEvent.y() < getY() || mouseButtonEvent.y() > getY() + getHeight()) return false;
+                parent.setSelected(this);
+                return true;
+            }
+        }
+    }
 
     private static class LocateList extends AbstractSelectionList<LocateList.QueryItem> {
         private final GuiSeedMapperLocator parent;

@@ -682,6 +682,7 @@
   "options.voxelmap.seedmapper.locateStructure": "Locate Structure",
   "options.voxelmap.seedmapper.locateBiome": "Locate Biome",
   "options.voxelmap.seedmapper.locateLoot": "Locate Loot",
+  "options.voxelmap.seedmapper.locateGear": "Locate Gear",
   "options.voxelmap.seedmapper.lootViewer": "Loot Viewer",
   "options.voxelmap.seedmapper.savedSeeds": "Saved Seeds",
   "options.voxelmap.seedmapper.cracking": "Seed Cracking",

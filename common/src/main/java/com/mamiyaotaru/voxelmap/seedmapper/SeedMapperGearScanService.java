@@ -201,22 +201,34 @@ public final class SeedMapperGearScanService {
         }
     }
 
-    /** One piece of a gear set and the enchantments worth the most on it. */
-    public record GearSlot(String item, String label, List<EnchantRequirement> ideal) {
+    /** One piece of a gear set, the enchantments worth the most on it, and any it must not have. */
+    public record GearSlot(String item, String label, List<EnchantRequirement> ideal,
+                           List<EnchantRequirement> forbidden) {
         public GearSlot {
             ideal = List.copyOf(ideal);
+            forbidden = List.copyOf(forbidden);
         }
     }
 
-    /** A max set never wants curses on it. */
+    /**
+     * A max set never wants curses on it. Both spellings are listed because newer versions of the
+     * game, and therefore cubiomes, report {@code curse_of_binding}/{@code curse_of_vanishing} while
+     * older players and commands write {@code binding_curse}/{@code vanishing_curse}.
+     */
     public static final List<EnchantRequirement> CURSES = List.of(
             EnchantRequirement.parse("binding_curse", "*"),
-            EnchantRequirement.parse("vanishing_curse", "*"));
+            EnchantRequirement.parse("vanishing_curse", "*"),
+            EnchantRequirement.parse("curse_of_binding", "*"),
+            EnchantRequirement.parse("curse_of_vanishing", "*"));
 
     /**
      * The pieces a max diamond set is made of, and the enchantments that matter most on each. End
      * cities hand out randomly enchanted diamond gear, so ranking by how many of these a piece has
      * finds the best piece of every kind in one pass.
+     */
+    /**
+     * The pieces of a max diamond set. No scanned loot table generates a diamond axe (end city and
+     * bastion loot never rolls one), so there is no axe slot: the sword and spear cover melee.
      */
     private static final List<GearSlot> MAX_SET_SLOTS = List.of(
             slot("diamond_helmet", "helmet",
@@ -227,10 +239,17 @@ public final class SeedMapperGearScanService {
                     "protection 4, unbreaking 3, mending *, swift_sneak 3"),
             slot("diamond_boots", "boots",
                     "protection 4, unbreaking 3, mending *, feather_falling 4, depth_strider 3, soul_speed 3"),
+            // A maxed sword is usually wanted without fire aspect (it cooks drops) and without
+            // knockback (it pushes mobs out of reach), so those are excluded, not merely unranked.
             slot("diamond_sword", "sword",
-                    "sharpness 5, unbreaking 3, mending *, looting 3, fire_aspect 2, sweeping_edge 3"),
-            slot("diamond_pickaxe", "pickaxe",
+                    "sharpness 5, unbreaking 3, mending *, looting 3, sweeping_edge 3",
+                    "fire_aspect *, knockback *"),
+            slot("diamond_spear", "spear",
+                    "sharpness 5, unbreaking 3, mending *, looting 3, lunge 3"),
+            slot("diamond_pickaxe", "pickaxe (fortune)",
                     "efficiency 5, unbreaking 3, mending *, fortune 3"),
+            slot("diamond_pickaxe", "pickaxe (silk touch)",
+                    "efficiency 5, unbreaking 3, mending *, silk_touch *"),
             slot("diamond_shovel", "shovel",
                     "efficiency 5, unbreaking 3, mending *, fortune 3"));
 
@@ -238,24 +257,34 @@ public final class SeedMapperGearScanService {
         return MAX_SET_SLOTS;
     }
 
-    /** One ranked query per max-set slot, with curses excluded. */
+    /** One ranked query per max-set slot, with curses (and each slot's own exclusions) excluded. */
     public static List<Query> maxSetQueries() {
         List<Query> queries = new ArrayList<>(MAX_SET_SLOTS.size());
         for (GearSlot slot : MAX_SET_SLOTS) {
-            queries.add(Query.bestOf(slot.item(), slot.ideal(), CURSES));
+            List<EnchantRequirement> forbidden = new ArrayList<>(CURSES);
+            forbidden.addAll(slot.forbidden());
+            queries.add(Query.bestOf(slot.item(), slot.ideal(), forbidden));
         }
         return List.copyOf(queries);
     }
 
     private static GearSlot slot(String item, String label, String ideal) {
+        return slot(item, label, ideal, "");
+    }
+
+    private static GearSlot slot(String item, String label, String ideal, String forbidden) {
+        return new GearSlot(item, label, parseRequirements(ideal), parseRequirements(forbidden));
+    }
+
+    private static List<EnchantRequirement> parseRequirements(String text) {
         List<EnchantRequirement> requirements = new ArrayList<>();
-        for (String clause : ideal.split(",")) {
+        for (String clause : text.split(",")) {
             String[] parts = clause.trim().split("\\s+");
             if (parts.length >= 2) {
                 requirements.add(EnchantRequirement.parse(parts[0], parts[1]));
             }
         }
-        return new GearSlot(item, label, requirements);
+        return List.copyOf(requirements);
     }
 
     /** One predicted item stack with the enchantments that were rolled onto it. */
@@ -281,9 +310,17 @@ public final class SeedMapperGearScanService {
                             int chestX, int chestZ, int distance, int score, GearItem item) {
     }
 
-    /** What to look for: every query is tested against the same loot pass. */
+    /**
+     * What to look for: every query is tested against the same loot pass.
+     *
+     * <p>{@code minRadius} makes the pass a ring: only structure regions whose centre lies in
+     * {@code [minRadius, radius)} are scanned, and every structure in them is kept. A ring-expanding
+     * search runs one pass per ring with {@code minRadius} set to the previous radius, so every
+     * region is scanned exactly once and the match counts stay exact. A negative {@code minRadius}
+     * means a single pass over everything within {@code radius}.</p>
+     */
     public record ScanRequest(long seed, int mcVersion, int dimension, int generatorFlags,
-                              int centerX, int centerZ, int radius,
+                              int centerX, int centerZ, int radius, int minRadius,
                               List<Integer> structureIds, List<Query> queries, int limitPerQuery) {
         public ScanRequest {
             structureIds = List.copyOf(structureIds);
@@ -340,6 +377,10 @@ public final class SeedMapperGearScanService {
     private static ScanResult scanLocked(ScanRequest request, Progress progress, long startedAt) {
         int mcVersion = request.mcVersion();
         List<Query> queries = request.queries();
+        // Negative means a single pass; zero or more means one ring of an expanding search.
+        boolean ringMode = request.minRadius() >= 0;
+        int minRadius = ringMode ? Math.max(0, Math.min(request.minRadius(), request.radius())) : 0;
+        long minRadiusSquared = (long) minRadius * minRadius;
 
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment generator = Generator.allocate(arena);
@@ -371,12 +412,15 @@ public final class SeedMapperGearScanService {
             // A huge radius would enumerate more regions than the scan can finish, so the radius is
             // reduced until it fits the budget and the reduced radius is reported back.
             int radius = Math.max(MIN_RADIUS, request.radius());
-            long totalRegions = countRegions(plans, radius);
-            while (totalRegions > MAX_REGIONS && radius > MIN_RADIUS) {
-                radius = Math.max(MIN_RADIUS, radius * 3 / 4);
-                totalRegions = countRegions(plans, radius);
+            // A long here matters: 46341^2 already overflows an int, and a large radius would then
+            // silently reject every structure.
+            long radiusSquared = (long) radius * radius;
+            long totalRegions = countRegions(plans, radius, minRadius);
+            while (totalRegions > MAX_REGIONS && radius > Math.max(MIN_RADIUS, minRadius + MIN_RADIUS)) {
+                radius = Math.max(minRadius + MIN_RADIUS, radius * 3 / 4);
+                radiusSquared = (long) radius * radius;
+                totalRegions = countRegions(plans, radius, minRadius);
             }
-            int radiusSquared = radius * radius;
 
             MemorySegment contextPtrPtr = arena.allocate(Cubiomes.C_POINTER);
             // Some structure types have no loot salt in a given cubiomes version (trail ruins at 26.3
@@ -422,6 +466,21 @@ public final class SeedMapperGearScanService {
                             }
                         }
 
+                        if (ringMode) {
+                            // The region that holds a structure is a box, so rings are split by the
+                            // region centre and every region belongs to exactly one of them. No
+                            // region is rescanned and no match is counted twice when the search
+                            // expands, and nothing in a scanned region is skipped by distance.
+                            int regionCenterX = regionX * plan.regionSize() + plan.regionSize() / 2;
+                            int regionCenterZ = regionZ * plan.regionSize() + plan.regionSize() / 2;
+                            long regionDx = (long) regionCenterX - request.centerX();
+                            long regionDz = (long) regionCenterZ - request.centerZ();
+                            long regionDistanceSquared = regionDx * regionDx + regionDz * regionDz;
+                            if (regionDistanceSquared < minRadiusSquared || regionDistanceSquared >= radiusSquared) {
+                                continue;
+                            }
+                        }
+
                         if (Cubiomes.getStructurePos(plan.structureId(), mcVersion, request.seed(),
                                 regionX, regionZ, structurePos) == 0) {
                             continue;
@@ -430,7 +489,7 @@ public final class SeedMapperGearScanService {
                         int structureZ = Pos.z(structurePos);
                         long dx = (long) structureX - request.centerX();
                         long dz = (long) structureZ - request.centerZ();
-                        if (dx * dx + dz * dz > radiusSquared) {
+                        if (!ringMode && dx * dx + dz * dz > radiusSquared) {
                             continue;
                         }
                         if (Cubiomes.isViableStructurePos(plan.structureId(), generator, structureX, structureZ, 0) == 0) {
@@ -558,6 +617,85 @@ public final class SeedMapperGearScanService {
         }
     }
 
+    /**
+     * Combines the per-ring results of an expanding search into one result.
+     *
+     * <p>The counts add up because the rings do not overlap; the candidate lists are merged and
+     * re-ranked with the same order a single pass would have used.</p>
+     */
+    public static ScanResult merge(List<ScanResult> steps, List<Query> queries, int limitPerQuery,
+                                   boolean cancelled) {
+        int queryCount = queries.size();
+        List<List<Candidate>> merged = new ArrayList<>(queryCount);
+        int[] matchCounts = new int[queryCount];
+        int structures = 0;
+        int chests = 0;
+        long elapsedMs = 0L;
+        int radius = 0;
+        for (ScanResult step : steps) {
+            structures += step.structures();
+            chests += step.chests();
+            elapsedMs += step.elapsedMs();
+            radius = Math.max(radius, step.radius());
+            for (int i = 0; i < queryCount; i++) {
+                if (i < step.matchCounts().length) {
+                    matchCounts[i] += step.matchCounts()[i];
+                }
+            }
+        }
+        for (int i = 0; i < queryCount; i++) {
+            List<Candidate> candidates = new ArrayList<>();
+            for (ScanResult step : steps) {
+                if (i < step.matches().size()) {
+                    candidates.addAll(step.matches().get(i));
+                }
+            }
+            candidates.sort(candidateOrder(queries.get(i)));
+            merged.add(List.copyOf(candidates.subList(0, Math.min(Math.max(1, limitPerQuery), candidates.size()))));
+        }
+        return new ScanResult(List.copyOf(merged), matchCounts, structures, chests, radius, elapsedMs, cancelled);
+    }
+
+    /** True when every query has at least one candidate. */
+    public static boolean allQueriesFound(ScanResult result) {
+        if (result.matches().isEmpty()) {
+            return false;
+        }
+        for (List<Candidate> candidates : result.matches()) {
+            if (candidates.isEmpty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * True when every query has a candidate that covers all of its {@code with} clauses.
+     *
+     * <p>This is the stop condition of an expanding search. For an exact query it is the same as
+     * {@link #allQueriesFound}, but a set query only ranks pieces, so "found" has to mean a piece
+     * with every listed enchantment rather than any diamond piece of that kind.</p>
+     */
+    public static boolean allQueriesCovered(ScanResult result, List<Query> queries, int minimumCoverage) {
+        if (result.matches().size() < queries.size()) {
+            return false;
+        }
+        for (int i = 0; i < queries.size(); i++) {
+            int required = Math.min(Math.max(1, minimumCoverage), queries.get(i).required().size());
+            boolean covered = false;
+            for (Candidate candidate : result.matches().get(i)) {
+                if (candidate.score() / 1000 >= required) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** Nearest first, unless the query ranks finds by how well they cover its ideal enchantments. */
     private static Comparator<Candidate> candidateOrder(Query query) {
         return query.rankByCoverage()
@@ -566,12 +704,19 @@ public final class SeedMapperGearScanService {
                         .thenComparing(Comparator.comparingInt(Candidate::score).reversed());
     }
 
-    private static long countRegions(List<StructurePlan> plans, int radius) {
+    private static long countRegions(List<StructurePlan> plans, int radius, int minRadius) {
         long total = 0;
         for (StructurePlan plan : plans) {
             long span = (long) Math.ceil((double) radius / plan.regionSize()) + 1L;
             long side = 2L * span + 1L;
-            total += side * side;
+            long all = side * side;
+            if (minRadius > 0) {
+                // Only the annulus between the previous ring and this one is scanned.
+                long innerSpan = (long) Math.ceil((double) minRadius / plan.regionSize());
+                long innerSide = 2L * innerSpan + 1L;
+                all = Math.max(0L, all - innerSide * innerSide);
+            }
+            total += all;
             if (total > MAX_REGIONS) {
                 return MAX_REGIONS + 1L;
             }

@@ -856,6 +856,7 @@ public final class VoxelMapSettings {
                         openScreen("seedmapper.locateStructure", "options.voxelmap.seedmapper.locateStructure", host, parent -> new GuiSeedMapperLocator(parent, GuiSeedMapperLocator.Mode.STRUCTURE)),
                         openScreen("seedmapper.locateBiome", "options.voxelmap.seedmapper.locateBiome", host, parent -> new GuiSeedMapperLocator(parent, GuiSeedMapperLocator.Mode.BIOME)),
                         openScreen("seedmapper.locateLoot", "options.voxelmap.seedmapper.locateLoot", host, parent -> new GuiSeedMapperLocator(parent, GuiSeedMapperLocator.Mode.LOOT)),
+                        openScreen("seedmapper.locateGear", "options.voxelmap.seedmapper.locateGear", host, parent -> new GuiSeedMapperLocator(parent, GuiSeedMapperLocator.Mode.GEAR)),
                         openScreen("seedmapper.lootViewer", "options.voxelmap.seedmapper.lootViewer", host, GuiSeedMapperLootViewer::new),
                         openScreen("seedmapper.savedSeeds", "options.voxelmap.seedmapper.savedSeeds", host, GuiSeedMapperSavedSeeds::new),
                         openScreen("seedmapper.cracking", "options.voxelmap.seedmapper.cracking", host, GuiSeedMapperCrackingMods::new)),

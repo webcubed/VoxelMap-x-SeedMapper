@@ -927,12 +927,152 @@ public final class SeedMapperCommandHandler {
 
     private record GearScanArgs(String item, List<SeedMapperGearScanService.EnchantRequirement> with,
                                 List<SeedMapperGearScanService.EnchantRequirement> without, boolean exact,
-                                int radius, int limit) {
+                                int radius, int limit, boolean untilFound) {
     }
 
-    private record GearReport(boolean setMode, String queryLabel, String structureLabel, List<String> labels,
-                              List<SeedMapperGearScanService.Query> queries, int centerX, int centerZ,
-                              int requestedRadius) {
+    /** Everything one gear scan needs, kept so a result can be reported the way it was asked for. */
+    public record GearReport(boolean setMode, String queryLabel, String structureLabel, List<String> labels,
+                             List<SeedMapperGearScanService.Query> queries, long seed, int mcVersion,
+                             int dimension, List<Integer> structureIds, int centerX, int centerZ,
+                             int requestedRadius, boolean untilFound, int limitPerQuery) {
+    }
+
+    /** Receives scan updates; the handler calls these on the client thread. */
+    public interface GearScanListener {
+        void onProgress(String message);
+
+        void onFinished(GearScanOutcome outcome);
+    }
+
+    /**
+     * The outcome of a gear scan. {@code result} is null when the scan could not start, and
+     * {@code error} then says why.
+     */
+    public record GearScanOutcome(GearReport report, SeedMapperGearScanService.ScanResult result, String error) {
+        public boolean ok() {
+            return this.result != null;
+        }
+
+        public boolean cancelled() {
+            return this.result != null && this.result.cancelled();
+        }
+    }
+
+    /** One item filter or the max-set slots, parsed from the text a player typed. */
+    private record GearSelection(boolean setMode, GearScanArgs parsed, String queryLabel, List<String> labels,
+                                 List<SeedMapperGearScanService.Query> queries) {
+    }
+
+    /** An expanding search starts here and doubles until it finds something or hits its limit. */
+    private static final int GEAR_START_RADIUS = 2048;
+
+    public static boolean isGearScanRunning() {
+        return GEAR_SCAN_RUNNING.get();
+    }
+
+    /** Asks the running gear scan, if any, to stop after its current region. */
+    public static void cancelGearScan() {
+        if (GEAR_SCAN_RUNNING.get()) {
+            gearScanCancelRequested = true;
+        }
+    }
+
+    /**
+     * Starts a gear scan for the GUI and reports back through the listener. A bad filter, a missing
+     * seed and a scan that is already running all arrive as an outcome with an error and no result.
+     */
+    public static void startGearScan(String filter, int maxRadius, boolean untilFound,
+                                     Integer fromX, Integer fromZ, GearScanListener listener) {
+        List<String> tokens = new ArrayList<>();
+        String text = filter == null ? "" : filter.trim();
+        for (String token : text.split("\\s+")) {
+            if (!token.isBlank()) {
+                tokens.add(token);
+            }
+        }
+        if (tokens.isEmpty()) {
+            listener.onFinished(new GearScanOutcome(null, null, "Enter an item or 'set' first."));
+            return;
+        }
+        GearSelection selection;
+        try {
+            selection = parseGearSelection(tokens);
+        } catch (IllegalArgumentException exception) {
+            listener.onFinished(new GearScanOutcome(null, null, "Invalid gear query: " + exception.getMessage()));
+            return;
+        }
+        GearReport report;
+        try {
+            report = buildGearReport(selection, maxRadius, untilFound, fromX, fromZ);
+        } catch (IllegalStateException exception) {
+            listener.onFinished(new GearScanOutcome(null, null, exception.getMessage()));
+            return;
+        }
+        if (!GEAR_SCAN_RUNNING.compareAndSet(false, true)) {
+            listener.onFinished(new GearScanOutcome(null, null, "A gear scan is already running."));
+            return;
+        }
+        gearScanCancelRequested = false;
+        launchGearScan(report, VoxelConstants.getVoxelMapInstance().getSeedMapperOptions()
+                .getResolvedCustomStructureSalts(), listener);
+    }
+
+    private static GearSelection parseGearSelection(List<String> tokens) {
+        boolean setMode = tokens.getFirst().equalsIgnoreCase("set");
+        GearScanArgs parsed = parseGearArgs(setMode ? tokens.subList(1, tokens.size()) : tokens, !setMode);
+        if (setMode && (parsed.item() != null || !parsed.with().isEmpty() || !parsed.without().isEmpty() || parsed.exact())) {
+            throw new IllegalArgumentException("set mode only takes radius, limit and until_found; "
+                    + "to filter one item use <item> with ... instead");
+        }
+        List<SeedMapperGearScanService.Query> queries;
+        List<String> labels;
+        if (setMode) {
+            List<String> slotLabels = new ArrayList<>();
+            for (SeedMapperGearScanService.GearSlot slot : SeedMapperGearScanService.maxSetSlots()) {
+                slotLabels.add(slot.label());
+            }
+            queries = SeedMapperGearScanService.maxSetQueries();
+            labels = List.copyOf(slotLabels);
+        } else {
+            queries = List.of(SeedMapperGearScanService.Query.exactMatch(parsed.item(), parsed.with(),
+                    parsed.without(), parsed.exact()));
+            labels = List.of(parsed.item());
+        }
+        String queryLabel = setMode ? "the max diamond set" : describeGearQuery(parsed);
+        return new GearSelection(setMode, parsed, queryLabel, labels, queries);
+    }
+
+    private static GearReport buildGearReport(GearSelection selection, int maxRadius, boolean untilFound) {
+        return buildGearReport(selection, maxRadius, untilFound, null, null);
+    }
+
+    private static GearReport buildGearReport(GearSelection selection, int maxRadius, boolean untilFound,
+                                              Integer fromX, Integer fromZ) {
+        long seed = resolveSeed();
+        if (seed == Long.MIN_VALUE) {
+            throw new IllegalStateException("No seed is available. Set one with /seedmap seed <seed>.");
+        }
+        int dimension = getCurrentCubiomesDimension();
+        if (dimension == Integer.MIN_VALUE) {
+            throw new IllegalStateException("No world loaded.");
+        }
+        int mcVersion = SeedMapperCompat.getMcVersion();
+        List<Integer> structureIds = gearStructureIds(dimension, mcVersion);
+        if (structureIds.isEmpty()) {
+            throw new IllegalStateException("No structure with predictable loot exists in this dimension.");
+        }
+        return new GearReport(selection.setMode(), selection.queryLabel(), describeGearStructures(structureIds),
+                selection.labels(), selection.queries(), seed, mcVersion, dimension, structureIds,
+                fromX != null ? fromX : commandX(), fromZ != null ? fromZ : commandZ(),
+                clampGearRadius(maxRadius), untilFound, clampGearLimit(selection.parsed().limit()));
+    }
+
+    private static int clampGearRadius(int radius) {
+        return Math.max(GEAR_MIN_RADIUS, Math.min(GEAR_MAX_RADIUS, radius));
+    }
+
+    private static int clampGearLimit(int limit) {
+        return limit > 0 ? Math.min(GEAR_MAX_LIMIT, limit) : GEAR_DEFAULT_LIMIT;
     }
 
     /**
@@ -943,10 +1083,11 @@ public final class SeedMapperCommandHandler {
     private static void locateGear(String[] args) {
         List<String> tokens = args.length <= 3 ? List.of() : Arrays.asList(Arrays.copyOfRange(args, 3, args.length));
         if (tokens.isEmpty()) {
-            send("Usage: /seedmap locate gear <item> [with <enchantment> <level>]... [without <enchantment> <level>]... [exactly] [radius <blocks>] [limit <count>]");
+            send("Usage: /seedmap locate gear <item> [with <enchantment> <level>]... [without <enchantment> <level>]... [exactly] [radius <blocks>] [limit <count>] [until_found]");
             send("Example: /seedmap locate gear diamond_chestplate with protection 4 with mending * with unbreaking 3 without binding_curse * exactly");
             send("Levels may be a number, a range like 3..5, or * for any. Use * as the item to match any item.");
             send("Or: /seedmap locate gear set [radius <blocks>] to rank the best piece of a max diamond set in one pass.");
+            send("until_found starts at 2048 blocks and doubles up to radius, stopping at the first ring that finds a match (in set mode: every slot has a piece with at least 3 of its listed enchantments).");
             return;
         }
         if (tokens.size() == 1 && tokens.getFirst().equalsIgnoreCase("cancel")) {
@@ -959,88 +1100,41 @@ public final class SeedMapperCommandHandler {
             return;
         }
 
-        boolean setMode = tokens.getFirst().equalsIgnoreCase("set");
-        GearScanArgs parsed;
-        List<SeedMapperGearScanService.Query> queries;
-        List<String> labels;
+        GearSelection selection;
         try {
-            parsed = parseGearArgs(setMode ? tokens.subList(1, tokens.size()) : tokens, !setMode);
-            if (setMode) {
-                List<String> slotLabels = new ArrayList<>();
-                for (SeedMapperGearScanService.GearSlot slot : SeedMapperGearScanService.maxSetSlots()) {
-                    slotLabels.add(slot.label());
-                }
-                queries = SeedMapperGearScanService.maxSetQueries();
-                labels = List.copyOf(slotLabels);
-            } else {
-                queries = List.of(SeedMapperGearScanService.Query.exactMatch(parsed.item(), parsed.with(),
-                        parsed.without(), parsed.exact()));
-                labels = List.of(parsed.item());
-            }
+            selection = parseGearSelection(tokens);
         } catch (IllegalArgumentException exception) {
             send("Invalid gear query: " + exception.getMessage());
             return;
         }
-        if (setMode && (parsed.item() != null || !parsed.with().isEmpty() || !parsed.without().isEmpty() || parsed.exact())) {
-            send("set mode only takes radius and limit; to filter one item use /seedmap locate gear <item> with ... instead.");
-            return;
-        }
-
-        long seed = resolveSeed();
-        if (seed == Long.MIN_VALUE) return;
-        int dimension = getCurrentCubiomesDimension();
-        if (dimension == Integer.MIN_VALUE) {
-            send("No world loaded.");
-            return;
-        }
-        int mcVersion = SeedMapperCompat.getMcVersion();
-        List<Integer> structureIds = gearStructureIds(dimension, mcVersion);
-        if (structureIds.isEmpty()) {
-            send("No structure with predictable loot exists in this dimension.");
-            return;
-        }
-
         SeedMapperSettingsManager settings = VoxelConstants.getVoxelMapInstance().getSeedMapperOptions();
-        int radius = parsed.radius() > 0 ? parsed.radius() : settings.gearScanMaxRadius;
-        radius = Math.max(GEAR_MIN_RADIUS, Math.min(GEAR_MAX_RADIUS, radius));
-        int limit = parsed.limit() > 0 ? Math.min(GEAR_MAX_LIMIT, parsed.limit()) : GEAR_DEFAULT_LIMIT;
-
+        int maxRadius = selection.parsed().radius() > 0 ? selection.parsed().radius() : settings.gearScanMaxRadius;
+        GearReport report;
+        try {
+            report = buildGearReport(selection, maxRadius, selection.parsed().untilFound());
+        } catch (IllegalStateException exception) {
+            send(exception.getMessage());
+            return;
+        }
         if (!GEAR_SCAN_RUNNING.compareAndSet(false, true)) {
             send("A gear scan is already running. Use /seedmap locate gear cancel to stop it.");
             return;
         }
         gearScanCancelRequested = false;
 
-        String queryLabel = setMode ? "the max diamond set" : describeGearQuery(parsed);
-        String structureLabel = describeGearStructures(structureIds);
-        GearReport report = new GearReport(setMode, queryLabel, structureLabel, labels, queries,
-                commandX(), commandZ(), radius);
-        SeedMapperGearScanService.ScanRequest request = new SeedMapperGearScanService.ScanRequest(
-                seed, mcVersion, dimension, 0, report.centerX(), report.centerZ(), radius,
-                structureIds, queries, limit);
-        Map<Integer, Integer> salts = settings.getResolvedCustomStructureSalts();
-
-        send("Scanning " + structureLabel + " within " + radius + " blocks for " + queryLabel + "...");
-
-        Thread worker = new Thread(() -> {
-            SeedMapperGearScanService.ScanResult result = null;
-            String failure = null;
-            try {
-                result = SeedMapperGearScanService.scan(request, salts, gearProgressReporter());
-            } catch (RuntimeException | LinkageError exception) {
-                failure = exception.getMessage() == null ? exception.getClass().getSimpleName() : exception.getMessage();
-            } finally {
-                GEAR_SCAN_RUNNING.set(false);
-            }
-            SeedMapperGearScanService.ScanResult finalResult = result;
-            String finalFailure = failure;
-            Minecraft.getInstance().execute(() -> reportGearScan(report, finalResult, finalFailure));
-        }, "VoxelMap-SeedMapper-GearScan");
-        worker.setDaemon(true);
-        worker.start();
+        if (report.untilFound()) {
+            send("Scanning " + report.structureLabel() + " for " + report.queryLabel() + " in rings, from "
+                    + Math.min(GEAR_START_RADIUS, report.requestedRadius()) + " to " + report.requestedRadius()
+                    + " blocks...");
+        } else {
+            send("Scanning " + report.structureLabel() + " within " + report.requestedRadius() + " blocks for "
+                    + report.queryLabel() + "...");
+        }
+        launchGearScan(report, settings.getResolvedCustomStructureSalts(), chatGearListener());
     }
 
-    private static SeedMapperGearScanService.Progress gearProgressReporter() {
+    private static SeedMapperGearScanService.Progress gearProgressReporter(int radius, boolean untilFound,
+                                                                          GearScanListener listener) {
         long startedAt = System.currentTimeMillis();
         long[] lastReport = {startedAt};
         return (handled, total) -> {
@@ -1048,19 +1142,100 @@ public final class SeedMapperCommandHandler {
                 return false;
             }
             long now = System.currentTimeMillis();
-            if (now - startedAt < 2000L || now - lastReport[0] < 2000L) {
+            if (now - lastReport[0] < 2000L) {
                 return true;
             }
             lastReport[0] = now;
             int percent = total <= 0 ? 0 : (int) Math.min(100L, (long) handled * 100L / total);
-            Minecraft.getInstance().execute(() -> send("Still scanning gear loot... " + percent + "%"));
+            String message = "Still scanning gear loot " + (untilFound ? "at " : "within ") + radius
+                    + " blocks... " + percent + "%";
+            Minecraft.getInstance().execute(() -> listener.onProgress(message));
             return true;
         };
+    }
+
+    private static GearScanListener chatGearListener() {
+        return new GearScanListener() {
+            @Override
+            public void onProgress(String message) {
+                send(message);
+            }
+
+            @Override
+            public void onFinished(GearScanOutcome outcome) {
+                reportGearScan(outcome);
+            }
+        };
+    }
+
+    private static void launchGearScan(GearReport report, Map<Integer, Integer> salts, GearScanListener listener) {
+        Thread worker = new Thread(() -> {
+            SeedMapperGearScanService.ScanResult result = null;
+            String failure = null;
+            try {
+                result = scanGearRings(report, salts, listener);
+            } catch (RuntimeException | LinkageError exception) {
+                failure = exception.getMessage() == null ? exception.getClass().getSimpleName() : exception.getMessage();
+            } finally {
+                GEAR_SCAN_RUNNING.set(false);
+            }
+            SeedMapperGearScanService.ScanResult finalResult = result;
+            String finalFailure = failure;
+            Minecraft.getInstance().execute(() -> listener.onFinished(new GearScanOutcome(report, finalResult, finalFailure)));
+        }, "VoxelMap-SeedMapper-GearScan");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    /**
+     * Runs the requested rings, widening the radius while nothing is found.
+     *
+     * <p>This is a loop rather than recursion on purpose: the work is the same, the depth stays
+     * constant, and cancelling between rings is a plain flag check. Each ring is scanned once and
+     * the per-ring results are merged, so the match counts stay exact.</p>
+     */
+    private static SeedMapperGearScanService.ScanResult scanGearRings(GearReport report, Map<Integer, Integer> salts,
+                                                                     GearScanListener listener) {
+        int outerRadius = Math.max(GEAR_MIN_RADIUS, report.requestedRadius());
+        int radius = report.untilFound() ? Math.min(GEAR_START_RADIUS, outerRadius) : outerRadius;
+        // A negative inner radius means a single pass; expanding searches start at ring zero.
+        int minRadius = report.untilFound() ? 0 : -1;
+        boolean cancelled = false;
+        List<SeedMapperGearScanService.ScanResult> steps = new ArrayList<>();
+        while (true) {
+            SeedMapperGearScanService.ScanRequest request = new SeedMapperGearScanService.ScanRequest(
+                    report.seed(), report.mcVersion(), report.dimension(), 0,
+                    report.centerX(), report.centerZ(), radius, minRadius,
+                    report.structureIds(), report.queries(), report.limitPerQuery());
+            SeedMapperGearScanService.ScanResult step = SeedMapperGearScanService.scan(request, salts,
+                    gearProgressReporter(radius, report.untilFound(), listener));
+            steps.add(step);
+            cancelled = step.cancelled();
+            if (cancelled || !report.untilFound()) {
+                break;
+            }
+            // A single exact item is found when a candidate matches every clause. A set is found
+            // when every slot has a piece with at least the first few of its ideal enchantments:
+            // demanding all of them on armour (thorns, soul speed, swift sneak) would never stop.
+            int minimumCoverage = report.setMode() ? 3 : Integer.MAX_VALUE;
+            if (SeedMapperGearScanService.allQueriesCovered(step, report.queries(), minimumCoverage)) {
+                break;
+            }
+            // The service shrinks a ring that would exceed its region budget; a wider one cannot fit
+            // either, so stop instead of scanning the same area again.
+            if (step.radius() < radius || radius >= outerRadius) {
+                break;
+            }
+            minRadius = radius;
+            radius = (int) Math.min((long) outerRadius, (long) radius * 2);
+        }
+        return SeedMapperGearScanService.merge(steps, report.queries(), report.limitPerQuery(), cancelled);
     }
 
     private static GearScanArgs parseGearArgs(List<String> tokens, boolean itemRequired) {
         String item = null;
         boolean exact = false;
+        boolean untilFound = false;
         int radius = -1;
         int limit = -1;
         List<SeedMapperGearScanService.EnchantRequirement> with = new ArrayList<>();
@@ -1095,6 +1270,7 @@ public final class SeedMapperCommandHandler {
                     }
                 }
                 case "exactly" -> exact = true;
+                case "until_found", "untilfound", "until-found" -> untilFound = true;
                 default -> {
                     if (item != null) {
                         throw new IllegalArgumentException("unexpected '" + tokens.get(i) + "'");
@@ -1107,7 +1283,7 @@ public final class SeedMapperCommandHandler {
         if (item == null && itemRequired) {
             throw new IllegalArgumentException("an item is required, for example diamond_chestplate, chestplate, or * for any item");
         }
-        return new GearScanArgs(item, List.copyOf(with), List.copyOf(without), exact, radius, limit);
+        return new GearScanArgs(item, List.copyOf(with), List.copyOf(without), exact, radius, limit, untilFound);
     }
 
     private static int parseGearNumber(String token, String what) {
@@ -1188,11 +1364,13 @@ public final class SeedMapperCommandHandler {
         return range.min() == range.max() ? Integer.toString(range.min()) : range.min() + ".." + range.max();
     }
 
-    private static void reportGearScan(GearReport report, SeedMapperGearScanService.ScanResult result, String failure) {
-        if (result == null) {
-            send("Gear scan failed: " + (failure == null ? "unknown error" : failure));
+    private static void reportGearScan(GearScanOutcome outcome) {
+        if (!outcome.ok()) {
+            send("Gear scan failed: " + (outcome.error() == null ? "unknown error" : outcome.error()));
             return;
         }
+        GearReport report = outcome.report();
+        SeedMapperGearScanService.ScanResult result = outcome.result();
         String scanned = result.structures() + " structures, " + result.chests() + " chests, "
                 + result.elapsedMs() + " ms";
         if (result.cancelled()) {
@@ -1202,11 +1380,20 @@ public final class SeedMapperCommandHandler {
         String radiusNote = result.radius() < report.requestedRadius()
                 ? " (radius reduced to stay within the scan budget)"
                 : "";
+        if (report.untilFound()) {
+            send("Searched widening rings out to " + result.radius() + " blocks" + radiusNote
+                    + " (" + scanned + ").");
+        }
         if (report.setMode()) {
             reportGearSet(report, result, scanned, radiusNote);
         } else {
             reportGearQuery(report, result, scanned, radiusNote);
         }
+    }
+
+    /** Renders a predicted stack's enchantments the way the chat report does, for the GUI. */
+    public static String gearItemSummary(SeedMapperGearScanService.GearItem item) {
+        return describeGearEnchantments(item);
     }
 
     private static void reportGearSet(GearReport report, SeedMapperGearScanService.ScanResult result,
