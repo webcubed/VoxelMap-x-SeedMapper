@@ -41,7 +41,9 @@ public final class SeedMapperCommandTree {
     );
     private static final List<String> SOURCE_WRAPPERS = List.of("run", "seeded", "positioned", "in", "versioned", "flagged", "as", "rotated");
     private static final List<String> ROOT_COMMANDS = List.of("help", "seed", "version", "map", "locate", "highlight", "vault", "mine", "export", "chunksync", "chunkanalysis", "updatechecker");
-    private static final List<String> LOCATE_TYPES = List.of("structure", "feature", "treasurecluster", "buried_treasure_cluster", "biome", "orevein", "slime", "slimechunk", "slime_chunk", "loot");
+    private static final List<String> LOCATE_TYPES = List.of("structure", "feature", "treasurecluster", "buried_treasure_cluster", "biome", "orevein", "slime", "slimechunk", "slime_chunk", "loot", "gear", "lootscan");
+    private static final List<String> GEAR_OPTIONS = List.of("with", "without", "exactly", "radius", "limit");
+    private static final List<String> GEAR_LEVELS = List.of("*", "1", "2", "3", "4", "5");
     private static final List<String> LOOT_QUERY_TERMS = List.of(
             "sentry_armor_trim_smithing_template", "vex_armor_trim_smithing_template",
             "wild_armor_trim_smithing_template", "ward_armor_trim_smithing_template",
@@ -121,7 +123,11 @@ public final class SeedMapperCommandTree {
                                 .executes(context -> runRaw(context, runner, "locate slime")))
                         .then(LiteralArgumentBuilder.<S>literal("loot")
                                 .then(RequiredArgumentBuilder.<S, String>argument("text", StringArgumentType.greedyString())
-                                        .executes(context -> run(context, runner, "locate loot " + StringArgumentType.getString(context, "text"))))))
+                                        .executes(context -> run(context, runner, "locate loot " + StringArgumentType.getString(context, "text")))))
+                        .then(LiteralArgumentBuilder.<S>literal("gear")
+                                .then(RequiredArgumentBuilder.<S, String>argument("query", StringArgumentType.greedyString())
+                                        .suggests(SeedMapperCommandTree::suggestGearArgument)
+                                        .executes(context -> run(context, runner, "locate gear " + StringArgumentType.getString(context, "query"))))))
                 .then(LiteralArgumentBuilder.<S>literal("vault")
                         .then(LiteralArgumentBuilder.<S>literal("predict")
                                 .executes(context -> runRaw(context, runner, "vault predict"))
@@ -279,6 +285,8 @@ public final class SeedMapperCommandTree {
                     return suggestToken(builder, current, LOOT_QUERY_TERMS);
                 }
                 return suggestToken(builder, current, LOOT_QUERY_TERMS);
+            case "gear", "lootscan", "loot_scan":
+                return suggestGear(builder, current, command);
             default:
                 return suggestToken(builder, current, LOCATE_TYPES);
         }
@@ -342,6 +350,61 @@ public final class SeedMapperCommandTree {
                         .distinct(),
                 tokenBuilder
         );
+    }
+
+    /**
+     * Suggests inside {@code locate gear}'s greedy argument by splitting the rest of the line into
+     * tokens, the same way the {@code source} command does.
+     */
+    private static <S> CompletableFuture<Suggestions> suggestGearArgument(CommandContext<S> context, SuggestionsBuilder builder) {
+        String remaining = builder.getRemaining();
+        String trimmed = remaining.trim();
+        boolean trailingSpace = remaining.endsWith(" ");
+        ArrayList<String> tokens = new ArrayList<>();
+        if (!trimmed.isEmpty()) {
+            tokens.addAll(List.of(trimmed.toLowerCase(Locale.ROOT).split("\\s+")));
+        }
+
+        String current = "";
+        if (!trailingSpace && !tokens.isEmpty()) {
+            current = tokens.remove(tokens.size() - 1);
+        }
+
+        ArrayList<String> command = new ArrayList<>();
+        command.add("locate");
+        command.add("gear");
+        command.addAll(tokens);
+        return suggestGear(builder, current, command);
+    }
+
+    private static CompletableFuture<Suggestions> suggestGear(SuggestionsBuilder builder, String current, List<String> command) {
+        String previous = command.size() >= 2 ? command.get(command.size() - 1) : "";
+        if (previous.equals("with") || previous.equals("without")) {
+            return suggestToken(builder, current, SeedMapperLootService.getEnchantSearchSuggestions(""));
+        }
+        if (previous.equals("radius") || previous.equals("limit")) {
+            return suggestToken(builder, current, List.of());
+        }
+        if (SeedMapperLootService.getEnchantSearchSuggestions("").contains(previous)) {
+            return suggestToken(builder, current, GEAR_LEVELS);
+        }
+        if (command.size() == 2) {
+            ArrayList<String> candidates = new ArrayList<>(List.of("set", "cancel"));
+            candidates.addAll(gearItemSuggestions());
+            return suggestToken(builder, current, candidates);
+        }
+        return suggestToken(builder, current, GEAR_OPTIONS);
+    }
+
+    /** Every item id without its namespace, so the filter can be tab completed. */
+    private static List<String> gearItemSuggestions() {
+        ArrayList<String> items = new ArrayList<>();
+        items.add("*");
+        for (net.minecraft.world.item.Item item : net.minecraft.core.registries.BuiltInRegistries.ITEM) {
+            items.add(net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(item).getPath());
+        }
+        items.sort(null);
+        return items;
     }
 
     private static boolean isNumeric(String text) {

@@ -54,6 +54,8 @@ public class SeedMapperSettingsManager implements ISubSettingsManager {
     /** Quart-aligned biome sampling height used by the world-map seed preview. */
     public int seedMapBiomeY = 64;
     public int minimapDistantMarkerRange = 2048;
+    /** How far {@code /seedmap locate gear} looks for matching loot, in blocks. */
+    public int gearScanMaxRadius = 8192;
     public boolean elytraDetection = false;
     public boolean containerDetection = false;
     public boolean spawnerDetection = false;
@@ -100,6 +102,7 @@ public class SeedMapperSettingsManager implements ISubSettingsManager {
                     case "SeedMapper Enabled" -> enabled = Boolean.parseBoolean(curLine[1]);
                     case "SeedMapper Show Distant" -> showDistant = Boolean.parseBoolean(curLine[1]);
                     case "SeedMapper Show Lootable Only" -> showLootableOnly = Boolean.parseBoolean(curLine[1]);
+                    case "SeedMapper Gear Scan Max Radius" -> gearScanMaxRadius = Mth.clamp(Integer.parseInt(curLine[1]), 256, 262144);
                     case "SeedMapper Large Biomes" -> largeBiomes = Boolean.parseBoolean(curLine[1]);
                     case "SeedMapper Minecraft Version" -> minecraftVersion = SeedMapperCompat.normalizeVersionId(curLine[1]);
                     case "SeedMapper Show Player Direction Arrow" -> {
@@ -213,6 +216,7 @@ public class SeedMapperSettingsManager implements ISubSettingsManager {
         out.println("SeedMapper Enabled:" + enabled);
         out.println("SeedMapper Show Distant:" + showDistant);
         out.println("SeedMapper Show Lootable Only:" + showLootableOnly);
+        out.println("SeedMapper Gear Scan Max Radius:" + gearScanMaxRadius);
         out.println("SeedMapper Large Biomes:" + largeBiomes);
         out.println("SeedMapper Minecraft Version:" + minecraftVersion);
         out.println("SeedMapper Manual Seed:" + manualSeed);

@@ -378,7 +378,7 @@ public final class SeedMapperLootService {
         }
     }
 
-    private static MemorySegment initLootTableContext(MemorySegment contextPtrPtr, MemorySegment lootTablePtr, Arena arena, String tableName, int mcVersion) {
+    static MemorySegment initLootTableContext(MemorySegment contextPtrPtr, MemorySegment lootTablePtr, Arena arena, String tableName, int mcVersion) {
         int init = 0;
         if (lootTablePtr != null && lootTablePtr.address() != 0L) {
             init = Cubiomes.init_loot_table_name(contextPtrPtr, lootTablePtr, mcVersion);
@@ -603,7 +603,7 @@ public final class SeedMapperLootService {
     public record LootItem(int slot, int count, String itemId, String displayName, String nbt, List<String> enchantments, List<Integer> enchantmentLevels) {
     }
 
-    private static boolean isTableSupported(int mcVersion, String tableName) {
+    static boolean isTableSupported(int mcVersion, String tableName) {
         if (tableName.contains("ancient_city")) {
             return mcVersion >= Cubiomes.MC_1_19();
         }

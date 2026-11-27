@@ -91,6 +91,13 @@ public final class SeedMapperCommandHandler {
     private static Consumer<String> statusSink;
     private static final ThreadLocal<SourceOverrides> SOURCE_OVERRIDES = new ThreadLocal<>();
     private static final AtomicBoolean ESP_RUNNING = new AtomicBoolean();
+    private static final AtomicBoolean GEAR_SCAN_RUNNING = new AtomicBoolean();
+    private static volatile boolean gearScanCancelRequested;
+    private static final int GEAR_DEFAULT_LIMIT = 3;
+    private static final int GEAR_MAX_LIMIT = 10;
+    private static final int GEAR_MIN_RADIUS = 256;
+    private static final int GEAR_MAX_RADIUS = 262_144;
+
     private static final int MAX_HIGHLIGHT_CHUNK_RANGE = 8;
     private static final long MAX_TERRAIN_BUFFER_BYTES = 64L * 1024L * 1024L;
     private static final int MAX_TERRAIN_HIGHLIGHTS = 100_000;
@@ -369,7 +376,7 @@ public final class SeedMapperCommandHandler {
 
     private static void handleLocate(String[] args) {
         if (args.length < 3) {
-            send("Usage: /seedmap locate <structure|biome|orevein|slime|loot> ...");
+            send("Usage: /seedmap locate <structure|biome|orevein|slime|loot|gear> ...");
             return;
         }
         switch (args[2].toLowerCase(Locale.ROOT)) {
@@ -379,7 +386,8 @@ public final class SeedMapperCommandHandler {
             case "orevein", "ore_vein" -> locateOreVein(args);
             case "slime", "slimechunk", "slime_chunk" -> locateSlimeChunk();
             case "loot" -> locateLoot(args);
-            default -> send("Unknown locate type. Use structure, biome, orevein, slime, or loot.");
+            case "gear", "lootscan", "loot_scan" -> locateGear(args);
+            default -> send("Unknown locate type. Use structure, biome, orevein, slime, loot, or gear.");
         }
     }
 
@@ -915,6 +923,387 @@ public final class SeedMapperCommandHandler {
         } catch (NumberFormatException ignored) {
             return false;
         }
+    }
+
+    private record GearScanArgs(String item, List<SeedMapperGearScanService.EnchantRequirement> with,
+                                List<SeedMapperGearScanService.EnchantRequirement> without, boolean exact,
+                                int radius, int limit) {
+    }
+
+    private record GearReport(boolean setMode, String queryLabel, String structureLabel, List<String> labels,
+                              List<SeedMapperGearScanService.Query> queries, int centerX, int centerZ,
+                              int requestedRadius) {
+    }
+
+    /**
+     * Scans predicted loot for items matching an enchantment filter, in the style of
+     * clientcommands' {@code /cenchant} predicate: {@code with}/{@code without} clauses plus an
+     * optional {@code exactly}.
+     */
+    private static void locateGear(String[] args) {
+        List<String> tokens = args.length <= 3 ? List.of() : Arrays.asList(Arrays.copyOfRange(args, 3, args.length));
+        if (tokens.isEmpty()) {
+            send("Usage: /seedmap locate gear <item> [with <enchantment> <level>]... [without <enchantment> <level>]... [exactly] [radius <blocks>] [limit <count>]");
+            send("Example: /seedmap locate gear diamond_chestplate with protection 4 with mending * with unbreaking 3 without binding_curse * exactly");
+            send("Levels may be a number, a range like 3..5, or * for any. Use * as the item to match any item.");
+            send("Or: /seedmap locate gear set [radius <blocks>] to rank the best piece of a max diamond set in one pass.");
+            return;
+        }
+        if (tokens.size() == 1 && tokens.getFirst().equalsIgnoreCase("cancel")) {
+            if (GEAR_SCAN_RUNNING.get()) {
+                gearScanCancelRequested = true;
+                send("Cancelling the gear scan.");
+            } else {
+                send("No gear scan is running.");
+            }
+            return;
+        }
+
+        boolean setMode = tokens.getFirst().equalsIgnoreCase("set");
+        GearScanArgs parsed;
+        List<SeedMapperGearScanService.Query> queries;
+        List<String> labels;
+        try {
+            parsed = parseGearArgs(setMode ? tokens.subList(1, tokens.size()) : tokens, !setMode);
+            if (setMode) {
+                List<String> slotLabels = new ArrayList<>();
+                for (SeedMapperGearScanService.GearSlot slot : SeedMapperGearScanService.maxSetSlots()) {
+                    slotLabels.add(slot.label());
+                }
+                queries = SeedMapperGearScanService.maxSetQueries();
+                labels = List.copyOf(slotLabels);
+            } else {
+                queries = List.of(SeedMapperGearScanService.Query.exactMatch(parsed.item(), parsed.with(),
+                        parsed.without(), parsed.exact()));
+                labels = List.of(parsed.item());
+            }
+        } catch (IllegalArgumentException exception) {
+            send("Invalid gear query: " + exception.getMessage());
+            return;
+        }
+        if (setMode && (parsed.item() != null || !parsed.with().isEmpty() || !parsed.without().isEmpty() || parsed.exact())) {
+            send("set mode only takes radius and limit; to filter one item use /seedmap locate gear <item> with ... instead.");
+            return;
+        }
+
+        long seed = resolveSeed();
+        if (seed == Long.MIN_VALUE) return;
+        int dimension = getCurrentCubiomesDimension();
+        if (dimension == Integer.MIN_VALUE) {
+            send("No world loaded.");
+            return;
+        }
+        int mcVersion = SeedMapperCompat.getMcVersion();
+        List<Integer> structureIds = gearStructureIds(dimension, mcVersion);
+        if (structureIds.isEmpty()) {
+            send("No structure with predictable loot exists in this dimension.");
+            return;
+        }
+
+        SeedMapperSettingsManager settings = VoxelConstants.getVoxelMapInstance().getSeedMapperOptions();
+        int radius = parsed.radius() > 0 ? parsed.radius() : settings.gearScanMaxRadius;
+        radius = Math.max(GEAR_MIN_RADIUS, Math.min(GEAR_MAX_RADIUS, radius));
+        int limit = parsed.limit() > 0 ? Math.min(GEAR_MAX_LIMIT, parsed.limit()) : GEAR_DEFAULT_LIMIT;
+
+        if (!GEAR_SCAN_RUNNING.compareAndSet(false, true)) {
+            send("A gear scan is already running. Use /seedmap locate gear cancel to stop it.");
+            return;
+        }
+        gearScanCancelRequested = false;
+
+        String queryLabel = setMode ? "the max diamond set" : describeGearQuery(parsed);
+        String structureLabel = describeGearStructures(structureIds);
+        GearReport report = new GearReport(setMode, queryLabel, structureLabel, labels, queries,
+                commandX(), commandZ(), radius);
+        SeedMapperGearScanService.ScanRequest request = new SeedMapperGearScanService.ScanRequest(
+                seed, mcVersion, dimension, 0, report.centerX(), report.centerZ(), radius,
+                structureIds, queries, limit);
+        Map<Integer, Integer> salts = settings.getResolvedCustomStructureSalts();
+
+        send("Scanning " + structureLabel + " within " + radius + " blocks for " + queryLabel + "...");
+
+        Thread worker = new Thread(() -> {
+            SeedMapperGearScanService.ScanResult result = null;
+            String failure = null;
+            try {
+                result = SeedMapperGearScanService.scan(request, salts, gearProgressReporter());
+            } catch (RuntimeException | LinkageError exception) {
+                failure = exception.getMessage() == null ? exception.getClass().getSimpleName() : exception.getMessage();
+            } finally {
+                GEAR_SCAN_RUNNING.set(false);
+            }
+            SeedMapperGearScanService.ScanResult finalResult = result;
+            String finalFailure = failure;
+            Minecraft.getInstance().execute(() -> reportGearScan(report, finalResult, finalFailure));
+        }, "VoxelMap-SeedMapper-GearScan");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private static SeedMapperGearScanService.Progress gearProgressReporter() {
+        long startedAt = System.currentTimeMillis();
+        long[] lastReport = {startedAt};
+        return (handled, total) -> {
+            if (gearScanCancelRequested) {
+                return false;
+            }
+            long now = System.currentTimeMillis();
+            if (now - startedAt < 2000L || now - lastReport[0] < 2000L) {
+                return true;
+            }
+            lastReport[0] = now;
+            int percent = total <= 0 ? 0 : (int) Math.min(100L, (long) handled * 100L / total);
+            Minecraft.getInstance().execute(() -> send("Still scanning gear loot... " + percent + "%"));
+            return true;
+        };
+    }
+
+    private static GearScanArgs parseGearArgs(List<String> tokens, boolean itemRequired) {
+        String item = null;
+        boolean exact = false;
+        int radius = -1;
+        int limit = -1;
+        List<SeedMapperGearScanService.EnchantRequirement> with = new ArrayList<>();
+        List<SeedMapperGearScanService.EnchantRequirement> without = new ArrayList<>();
+
+        for (int i = 0; i < tokens.size(); i++) {
+            String token = tokens.get(i).toLowerCase(Locale.ROOT);
+            switch (token) {
+                case "radius" -> {
+                    if (i + 1 >= tokens.size()) {
+                        throw new IllegalArgumentException("radius needs a block count");
+                    }
+                    radius = parseGearNumber(tokens.get(++i), "radius");
+                }
+                case "limit", "candidates" -> {
+                    if (i + 1 >= tokens.size()) {
+                        throw new IllegalArgumentException("limit needs a count");
+                    }
+                    limit = parseGearNumber(tokens.get(++i), "limit");
+                }
+                case "with", "without" -> {
+                    if (i + 2 >= tokens.size()) {
+                        throw new IllegalArgumentException(token + " needs an enchantment and a level, for example "
+                                + token + " protection 4 or " + token + " protection *");
+                    }
+                    SeedMapperGearScanService.EnchantRequirement requirement =
+                            SeedMapperGearScanService.EnchantRequirement.parse(tokens.get(++i), tokens.get(++i));
+                    if (token.equals("with")) {
+                        with.add(requirement);
+                    } else {
+                        without.add(requirement);
+                    }
+                }
+                case "exactly" -> exact = true;
+                default -> {
+                    if (item != null) {
+                        throw new IllegalArgumentException("unexpected '" + tokens.get(i) + "'");
+                    }
+                    item = tokens.get(i);
+                }
+            }
+        }
+
+        if (item == null && itemRequired) {
+            throw new IllegalArgumentException("an item is required, for example diamond_chestplate, chestplate, or * for any item");
+        }
+        return new GearScanArgs(item, List.copyOf(with), List.copyOf(without), exact, radius, limit);
+    }
+
+    private static int parseGearNumber(String token, String what) {
+        int value;
+        try {
+            value = Integer.parseInt(token);
+        } catch (NumberFormatException exception) {
+            throw new IllegalArgumentException(what + " must be a number, not '" + token + "'");
+        }
+        if (value <= 0) {
+            throw new IllegalArgumentException(what + " must be positive");
+        }
+        return value;
+    }
+
+    /**
+     * Structures whose chests SeedMapper can predict, in the given dimension. Strongholds are left
+     * out because they are not placed on a region grid, so the scan cannot enumerate them; the
+     * older {@code locate loot} command still covers their chests.
+     */
+    private static List<Integer> gearStructureIds(int dimension, int mcVersion) {
+        LinkedHashSet<Integer> ids = new LinkedHashSet<>();
+        for (SeedMapperFeature feature : SeedMapperFeature.values()) {
+            if (feature.structureId() < 0 || feature.structureId() == Cubiomes.Stronghold()
+                    || !feature.availableInVersion(mcVersion)
+                    || !feature.availableInDimension(dimension)
+                    || !SeedMapperLootService.LOOT_SUPPORTED_STRUCTURES.contains(feature.structureId())
+                    || !SeedMapperLootService.hasPredictableLoot(feature)) {
+                continue;
+            }
+            ids.add(feature.structureId());
+        }
+        return List.copyOf(ids);
+    }
+
+    private static String describeGearStructures(List<Integer> structureIds) {
+        ArrayList<String> names = new ArrayList<>();
+        try {
+            for (int structureId : structureIds) {
+                MemorySegment pointer = Cubiomes.struct2str(structureId);
+                String name = pointer == null || pointer.address() == 0L
+                        ? "structure"
+                        : pointer.getString(0).replace('_', ' ');
+                if (!names.contains(name)) {
+                    names.add(name);
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            names.clear();
+        }
+        if (names.isEmpty()) {
+            return "structure";
+        }
+        return names.size() <= 2 ? String.join("/", names) : names.size() + " structure types";
+    }
+
+    /** Echoes the filter the way it was given, without the radius and limit options. */
+    private static String describeGearQuery(GearScanArgs parsed) {
+        StringBuilder text = new StringBuilder(parsed.item() == null ? "any item" : parsed.item());
+        for (SeedMapperGearScanService.EnchantRequirement requirement : parsed.with()) {
+            text.append(" with ").append(requirement.enchantment()).append(' ')
+                    .append(describeGearLevel(requirement.level()));
+        }
+        for (SeedMapperGearScanService.EnchantRequirement requirement : parsed.without()) {
+            text.append(" without ").append(requirement.enchantment()).append(' ')
+                    .append(describeGearLevel(requirement.level()));
+        }
+        if (parsed.exact()) {
+            text.append(" exactly");
+        }
+        return text.toString();
+    }
+
+    private static String describeGearLevel(SeedMapperGearScanService.LevelRange range) {
+        if (range.max() == Integer.MAX_VALUE) {
+            return range.min() <= 1 ? "*" : range.min() + "..*";
+        }
+        return range.min() == range.max() ? Integer.toString(range.min()) : range.min() + ".." + range.max();
+    }
+
+    private static void reportGearScan(GearReport report, SeedMapperGearScanService.ScanResult result, String failure) {
+        if (result == null) {
+            send("Gear scan failed: " + (failure == null ? "unknown error" : failure));
+            return;
+        }
+        String scanned = result.structures() + " structures, " + result.chests() + " chests, "
+                + result.elapsedMs() + " ms";
+        if (result.cancelled()) {
+            send("Gear scan cancelled after " + scanned + ".");
+            return;
+        }
+        String radiusNote = result.radius() < report.requestedRadius()
+                ? " (radius reduced to stay within the scan budget)"
+                : "";
+        if (report.setMode()) {
+            reportGearSet(report, result, scanned, radiusNote);
+        } else {
+            reportGearQuery(report, result, scanned, radiusNote);
+        }
+    }
+
+    private static void reportGearSet(GearReport report, SeedMapperGearScanService.ScanResult result,
+                                      String scanned, String radiusNote) {
+        send("Max diamond set within " + result.radius() + " blocks" + radiusNote + " (" + scanned
+                + ", curses excluded).");
+        ArrayList<String> missing = new ArrayList<>();
+        int found = 0;
+        for (int slotIndex = 0; slotIndex < report.queries().size(); slotIndex++) {
+            List<SeedMapperGearScanService.Candidate> candidates = result.matches().get(slotIndex);
+            String label = slotIndex < report.labels().size() ? report.labels().get(slotIndex) : "piece";
+            if (candidates.isEmpty()) {
+                missing.add(label);
+                continue;
+            }
+            found++;
+            SeedMapperGearScanService.Candidate best = candidates.getFirst();
+            send("  " + label + ": " + describeGearCandidate(best, report.centerX(), report.centerZ())
+                    + " - " + describeGearEnchantments(best.item()));
+        }
+        if (!missing.isEmpty()) {
+            send("Not found at this distance: " + String.join(", ", missing) + ".");
+        }
+        if (found == 0) {
+            send("Nothing was found; try a bigger radius, e.g. radius " + Math.min(GEAR_MAX_RADIUS, result.radius() * 2) + ".");
+        }
+    }
+
+    private static void reportGearQuery(GearReport report, SeedMapperGearScanService.ScanResult result,
+                                        String scanned, String radiusNote) {
+        int total = result.matchCounts().length > 0 ? result.matchCounts()[0] : 0;
+        List<SeedMapperGearScanService.Candidate> candidates = result.matches().isEmpty()
+                ? List.of()
+                : result.matches().getFirst();
+        if (total <= 0) {
+            send("No item matching '" + report.queryLabel() + "' within " + result.radius() + " blocks"
+                    + radiusNote + " (" + scanned + ").");
+            send("Try a bigger radius, e.g. radius " + Math.min(GEAR_MAX_RADIUS, result.radius() * 2)
+                    + ", or relax the enchantment filter.");
+            return;
+        }
+
+        send("Found " + total + " matching stack(s) for '" + report.queryLabel() + "' within "
+                + result.radius() + " blocks" + radiusNote + " (" + scanned + ").");
+        for (int i = 0; i < candidates.size(); i++) {
+            SeedMapperGearScanService.Candidate candidate = candidates.get(i);
+            String prefix = i == 0 ? "Nearest: " : (i + 1) + ". ";
+            send(prefix + describeGearCandidate(candidate, report.centerX(), report.centerZ())
+                    + (candidate.item().count() > 1 ? " x" + candidate.item().count() : "")
+                    + " - " + describeGearEnchantments(candidate.item()));
+        }
+        if (total > candidates.size()) {
+            send("(" + (total - candidates.size()) + " more matched; use limit "
+                    + Math.min(GEAR_MAX_LIMIT, total) + " to list more.)");
+        }
+
+        SeedMapperGearScanService.Candidate nearest = candidates.getFirst();
+        highlightLocation("loot:" + report.labels().getFirst(), nearest.structureX(), nearest.structureZ());
+    }
+
+    private static String describeGearCandidate(SeedMapperGearScanService.Candidate candidate, int centerX, int centerZ) {
+        int dx = candidate.structureX() - centerX;
+        int dz = candidate.structureZ() - centerZ;
+        return "X=" + candidate.structureX() + " Z=" + candidate.structureZ()
+                + " (" + candidate.distance() + " blocks " + describeDirection(dx, dz) + ")"
+                + ", chest at X=" + candidate.chestX() + " Z=" + candidate.chestZ();
+    }
+
+    private static String describeGearEnchantments(SeedMapperGearScanService.GearItem item) {
+        if (item.enchantments().isEmpty()) {
+            return "no enchantments";
+        }
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < item.enchantments().size(); i++) {
+            if (i > 0) {
+                text.append(", ");
+            }
+            int level = i < item.levels().size() ? item.levels().get(i) : 0;
+            text.append(item.enchantments().get(i)).append(' ').append(describeEnchantmentLevel(level));
+        }
+        return text.toString();
+    }
+
+    private static String describeEnchantmentLevel(int level) {
+        return switch (level) {
+            case 1 -> "I";
+            case 2 -> "II";
+            case 3 -> "III";
+            case 4 -> "IV";
+            case 5 -> "V";
+            case 6 -> "VI";
+            case 7 -> "VII";
+            case 8 -> "VIII";
+            case 9 -> "IX";
+            case 10 -> "X";
+            default -> Integer.toString(level);
+        };
     }
     private static void locateSlimeChunk() {
         long seed = resolveSeed();
@@ -2449,6 +2838,8 @@ public final class SeedMapperCommandHandler {
         lines.add("/seedmap locate orevein <iron|copper>");
         lines.add("/seedmap locate slime");
         lines.add("/seedmap locate loot <text>");
+        lines.add("/seedmap locate gear <item> [with <enchant> <level>]... [without <enchant> <level>]... [exactly] [radius <blocks>] [limit <count>]");
+        lines.add("/seedmap locate gear set [radius <blocks>]");
         lines.add("/seedmap vault predict [offset] [ominous] [amount]");
         lines.add("/seedmap highlight ore <block> [chunks]");
         lines.add("/seedmap highlight orevein [chunks]");
