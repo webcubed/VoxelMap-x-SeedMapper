@@ -17,7 +17,7 @@ import java.lang.foreign.MemorySegment;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -339,9 +339,14 @@ public final class SeedMapperGearScanService {
      * @param matchCounts   per query: how many stacks matched in total, before trimming
      * @param radius        the radius actually scanned, which may be smaller than requested
      * @param cancelled     true when the progress listener stopped the scan
+     * @param skippedStructureIds structure types with no native salt config; their chests were
+     *                      never visited, so a miss is not evidence of absence there
      */
     public record ScanResult(List<List<Candidate>> matches, int[] matchCounts, int structures, int chests,
-                             int radius, long elapsedMs, boolean cancelled) {
+                             int radius, long elapsedMs, boolean cancelled, List<Integer> skippedStructureIds) {
+        public ScanResult {
+            skippedStructureIds = List.copyOf(skippedStructureIds);
+        }
     }
 
     /** Reports progress and may cancel; returning {@code false} stops the scan. */
@@ -375,7 +380,7 @@ public final class SeedMapperGearScanService {
             matches.add(List.of());
         }
         return new ScanResult(List.copyOf(matches), new int[request.queries().size()], 0, 0,
-                Math.max(0, request.radius()), (System.nanoTime() - startedAt) / 1_000_000L, false);
+                Math.max(0, request.radius()), (System.nanoTime() - startedAt) / 1_000_000L, false, List.of());
     }
 
     private static ScanResult scanLocked(ScanRequest request, Progress progress, long startedAt) {
@@ -427,10 +432,12 @@ public final class SeedMapperGearScanService {
             }
 
             MemorySegment contextPtrPtr = arena.allocate(Cubiomes.C_POINTER);
-            // Some structure types have no loot salt in a given cubiomes version (trail ruins at 26.3
-            // for example). Remember the failure so the type is skipped instead of retried per
-            // structure, which would log one native error for every structure found.
-            Set<Integer> unsupportedSaltTypes = new HashSet<>();
+            // Some structure types have no loot salt in this cubiomes build (trail ruins, ancient
+            // cities and trial chambers at 26.3, for example). Remember them so the type is skipped
+            // instead of retried per structure -- that would log one native error for every
+            // structure found -- and so a report can name what it could not read. Insertion order
+            // is the request order, because the structure plans are scanned in that order.
+            Set<Integer> skippedStructureTypes = new LinkedHashSet<>();
             Map<Integer, String> itemNames = new HashMap<>();
             Map<Integer, String> enchantmentNames = new HashMap<>();
             LootCache lootCache = new LootCache(arena);
@@ -507,7 +514,7 @@ public final class SeedMapperGearScanService {
                             continue;
                         }
 
-                        if (unsupportedSaltTypes.contains(plan.structureId())) {
+                        if (skippedStructureTypes.contains(plan.structureId())) {
                             continue;
                         }
                         int biome = Cubiomes.getBiomeAt(generator, 4,
@@ -520,7 +527,7 @@ public final class SeedMapperGearScanService {
                             }
                         }
                         if (Cubiomes.getStructureSaltConfig(plan.structureId(), mcVersion, biome, saltConfig) == 0) {
-                            unsupportedSaltTypes.add(plan.structureId());
+                            skippedStructureTypes.add(plan.structureId());
                             continue;
                         }
 
@@ -617,7 +624,7 @@ public final class SeedMapperGearScanService {
             }
 
             return new ScanResult(List.copyOf(trimmed), matchCounts, structures, chests, radius,
-                    (System.nanoTime() - startedAt) / 1_000_000L, cancelled);
+                    (System.nanoTime() - startedAt) / 1_000_000L, cancelled, List.copyOf(skippedStructureTypes));
         }
     }
 
@@ -664,9 +671,11 @@ public final class SeedMapperGearScanService {
         int chests = 0;
         long elapsedMs = 0L;
         int radius = 0;
+        Set<Integer> skippedStructureIds = new LinkedHashSet<>();
         for (ScanResult step : steps) {
             structures += step.structures();
             chests += step.chests();
+            skippedStructureIds.addAll(step.skippedStructureIds());
             elapsedMs += step.elapsedMs();
             radius = Math.max(radius, step.radius());
             for (int i = 0; i < queryCount; i++) {
@@ -685,7 +694,36 @@ public final class SeedMapperGearScanService {
             candidates.sort(candidateOrder(queries.get(i)));
             merged.add(List.copyOf(candidates.subList(0, Math.min(Math.max(1, limitPerQuery), candidates.size()))));
         }
-        return new ScanResult(List.copyOf(merged), matchCounts, structures, chests, radius, elapsedMs, cancelled);
+        return new ScanResult(List.copyOf(merged), matchCounts, structures, chests, radius, elapsedMs, cancelled,
+                List.copyOf(skippedStructureIds));
+    }
+
+    /**
+     * The display names of structure types, without duplicates, so a report can name them: e.g.
+     * {@code [ancient city, trial chambers]}.
+     */
+    public static List<String> structureNameList(List<Integer> structureIds) {
+        List<String> names = new ArrayList<>(structureIds.size());
+        for (int structureId : structureIds) {
+            String name;
+            try {
+                MemorySegment pointer = Cubiomes.struct2str(structureId);
+                name = pointer == null || pointer.address() == 0L
+                        ? "structure"
+                        : pointer.getString(0).replace('_', ' ');
+            } catch (RuntimeException | LinkageError ignored) {
+                name = "structure";
+            }
+            if (!names.contains(name)) {
+                names.add(name);
+            }
+        }
+        return List.copyOf(names);
+    }
+
+    /** The display names of structure types joined for a sentence, e.g. {@code ancient city, trail ruins}. */
+    public static String structureNames(List<Integer> structureIds) {
+        return String.join(", ", structureNameList(structureIds));
     }
 
     /**

@@ -76,6 +76,8 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
     private Button untilFoundButton;
     private Button cancelGearButton;
     private Button maxSetButton;
+    private Button dimensionButton;
+    private int gearDimension = Integer.MIN_VALUE;
     private GearResultList gearList;
     private List<GearRow> gearRows = List.of();
     private boolean gearScanActive;
@@ -177,6 +179,17 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
                     .build());
             addHighlightButton = addRenderableWidget(Button.builder(Component.literal("Add Highlight"), button -> addHighlight())
                     .bounds(left + 182, secondRow, 118, 20)
+                    .build());
+
+            // The search can run in another dimension, so the scan does not require walking there.
+            // A resize runs init() again; only pick the player's dimension the first time so the
+            // choice survives it.
+            if (gearDimension == Integer.MIN_VALUE) {
+                gearDimension = getCurrentCubiomesDimension();
+            }
+            dimensionButton = addRenderableWidget(Button.builder(Component.literal(gearDimensionLabel()),
+                            button -> cycleGearDimension())
+                    .bounds(left, secondRow + 24, 300, 20)
                     .build());
         } else {
             locateButton = addRenderableWidget(Button.builder(Component.literal("Locate"), button -> locateSelected())
@@ -398,6 +411,32 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
         return query;
     }
 
+    private String gearDimensionLabel() {
+        String name = "current";
+        if (gearDimension == Cubiomes.DIM_OVERWORLD()) {
+            name = "Overworld";
+        } else if (gearDimension == Cubiomes.DIM_NETHER()) {
+            name = "Nether";
+        } else if (gearDimension == Cubiomes.DIM_END()) {
+            name = "End";
+        }
+        return "Dimension: " + name;
+    }
+
+    /** Overworld, then Nether, then End, then back; starts from the dimension the player is in. */
+    private void cycleGearDimension() {
+        if (gearDimension == Cubiomes.DIM_OVERWORLD()) {
+            gearDimension = Cubiomes.DIM_NETHER();
+        } else if (gearDimension == Cubiomes.DIM_NETHER()) {
+            gearDimension = Cubiomes.DIM_END();
+        } else {
+            gearDimension = Cubiomes.DIM_OVERWORLD();
+        }
+        if (dimensionButton != null) {
+            dimensionButton.setMessage(Component.literal(gearDimensionLabel()));
+        }
+    }
+
     private void updateButtons() {
         boolean hasSelection = switch (mode) {
             case LOOT -> !getActiveLootQuery().isBlank();
@@ -410,6 +449,7 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
         if (untilFoundButton != null) untilFoundButton.active = hasSelection && !gearScanActive;
         if (cancelGearButton != null) cancelGearButton.active = gearScanActive;
         if (maxSetButton != null) maxSetButton.active = !gearScanActive;
+        if (dimensionButton != null) dimensionButton.active = !gearScanActive;
         if (copyButton != null) copyButton.active = hasResult;
         if (addWaypointButton != null) addWaypointButton.active = hasResult;
         if (addHighlightButton != null) addHighlightButton.active = hasResult;
@@ -661,7 +701,7 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
     }
     private int fromY() { return statusY() + 34; }
     private int actionsY() { return fromY() + 28; }
-    private int doneY() { return mode == Mode.GEAR ? actionsY() + 48 : actionsY() + 24; }
+    private int doneY() { return mode == Mode.GEAR ? actionsY() + 72 : actionsY() + 24; }
 
     private void startGearScan(boolean untilFound) {
         if (gearScanActive || gearFilterInput == null) {
@@ -686,7 +726,8 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
         statusColor = 0xFFAAAAAA;
         updateButtons();
 
-        SeedMapperCommandHandler.startGearScan(filter, parseGearRadius(), untilFound, fromX, fromZ,
+        Integer dimension = gearDimension == Integer.MIN_VALUE ? null : gearDimension;
+        SeedMapperCommandHandler.startGearScan(filter, parseGearRadius(), untilFound, fromX, fromZ, dimension,
                 new SeedMapperCommandHandler.GearScanListener() {
                     @Override
                     public void onProgress(String message) {
@@ -716,7 +757,8 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
         if (result.cancelled()) {
             resultText = "Scan cancelled";
             statusText = "";
-            gearStatsText = result.structures() + " structures, " + result.chests() + " chests";
+            gearStatsText = result.structures() + " structures, " + result.chests() + " chests"
+                    + skippedNote(result);
             statusColor = 0xFFFFAA55;
             updateButtons();
             return;
@@ -745,15 +787,22 @@ public class GuiSeedMapperLocator extends GuiScreenMinimap {
         if (rows.isEmpty()) {
             resultText = "No match within " + result.radius() + " blocks";
             statusText = "";
-            gearStatsText = scanned + " - try a bigger radius or a looser filter";
+            gearStatsText = scanned + " - try a bigger radius or a looser filter" + skippedNote(result);
             statusColor = 0xFFFFAA55;
             updateButtons();
             return;
         }
 
-        gearStatsText = rows.size() + " candidates, " + scanned;
+        gearStatsText = rows.size() + " candidates, " + scanned + skippedNote(result);
         statusColor = 0xFF8FE38F;
         applyGearRow(rows.getFirst());
+    }
+
+    /** Names the structure types the scan could not read, or empty when it covered all of them. */
+    private String skippedNote(SeedMapperGearScanService.ScanResult result) {
+        return result.skippedStructureIds().isEmpty()
+                ? ""
+                : "; skipped " + SeedMapperGearScanService.structureNames(result.skippedStructureIds());
     }
 
     private String gearRowText(String label, String coverage, String missing,

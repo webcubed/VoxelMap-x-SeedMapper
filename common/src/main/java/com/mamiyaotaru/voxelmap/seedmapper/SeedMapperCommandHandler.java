@@ -927,7 +927,7 @@ public final class SeedMapperCommandHandler {
 
     private record GearScanArgs(String item, List<SeedMapperGearScanService.EnchantRequirement> with,
                                 List<SeedMapperGearScanService.EnchantRequirement> without, boolean exact,
-                                int radius, int limit, boolean untilFound, int quality) {
+                                int radius, int limit, boolean untilFound, int quality, int dimension) {
     }
 
     /** Everything one gear scan needs, kept so a result can be reported the way it was asked for. */
@@ -974,7 +974,7 @@ public final class SeedMapperCommandHandler {
      * seed and a scan that is already running all arrive as an outcome with an error and no result.
      */
     public static void startGearScan(String filter, int maxRadius, boolean untilFound,
-                                     Integer fromX, Integer fromZ, GearScanListener listener) {
+                                     Integer fromX, Integer fromZ, Integer dimension, GearScanListener listener) {
         List<String> tokens = new ArrayList<>();
         String text = filter == null ? "" : filter.trim();
         for (String token : text.split("\\s+")) {
@@ -995,7 +995,7 @@ public final class SeedMapperCommandHandler {
         }
         GearReport report;
         try {
-            report = buildGearReport(selection, maxRadius, untilFound, fromX, fromZ);
+            report = buildGearReport(selection, maxRadius, untilFound, fromX, fromZ, dimension);
         } catch (IllegalStateException exception) {
             listener.onFinished(new GearScanOutcome(null, null, exception.getMessage()));
             return;
@@ -1038,16 +1038,22 @@ public final class SeedMapperCommandHandler {
     }
 
     private static GearReport buildGearReport(GearSelection selection, int maxRadius, boolean untilFound) {
-        return buildGearReport(selection, maxRadius, untilFound, null, null);
+        return buildGearReport(selection, maxRadius, untilFound, null, null, null);
     }
 
     private static GearReport buildGearReport(GearSelection selection, int maxRadius, boolean untilFound,
-                                              Integer fromX, Integer fromZ) {
+                                              Integer fromX, Integer fromZ, Integer dimensionOverride) {
         long seed = resolveSeed();
         if (seed == Long.MIN_VALUE) {
             throw new IllegalStateException("No seed is available. Set one with /seedmap seed <seed>.");
         }
-        int dimension = getCurrentCubiomesDimension();
+        // A `dimension` token in the typed filter wins, then the GUI selector (which passes the
+        // dimension it shows); otherwise scan where the player is standing.
+        int dimension = selection.parsed().dimension() != Integer.MIN_VALUE
+                ? selection.parsed().dimension()
+                : dimensionOverride != null
+                        ? dimensionOverride
+                        : getCurrentCubiomesDimension();
         if (dimension == Integer.MIN_VALUE) {
             throw new IllegalStateException("No world loaded.");
         }
@@ -1082,10 +1088,11 @@ public final class SeedMapperCommandHandler {
     private static void locateGear(String[] args) {
         List<String> tokens = args.length <= 3 ? List.of() : Arrays.asList(Arrays.copyOfRange(args, 3, args.length));
         if (tokens.isEmpty()) {
-            send("Usage: /seedmap locate gear <item> [with <enchantment> <level>]... [without <enchantment> <level>]... [exactly] [radius <blocks>] [limit <count>] [until_found]");
+            send("Usage: /seedmap locate gear <item> [with <enchantment> <level>]... [without <enchantment> <level>]... [exactly] [radius <blocks>] [limit <count>] [until_found] [dimension <overworld|nether|end>]");
             send("Example: /seedmap locate gear diamond_chestplate with protection 4 with mending * with unbreaking 3 without binding_curse * exactly");
             send("Levels may be a number, a range like 3..5, or * for any. Use * as the item to match any item.");
-            send("Or: /seedmap locate gear set [radius <blocks>] to rank the best piece of a max diamond set in one pass.");
+            send("Or: /seedmap locate gear set [radius <blocks>] [dimension <overworld|nether|end>] to rank the best piece of a max diamond set in one pass.");
+            send("dimension chooses where to scan; it defaults to the dimension you are in.");
             send("until_found starts at 2048 blocks and doubles up to radius, stopping at the first ring that finds a match.");
             send("In set mode a slot counts as found with `quality <n>` of its listed enchantments (default 3), for example: set until_found quality 4 radius 32768.");
             return;
@@ -1123,12 +1130,13 @@ public final class SeedMapperCommandHandler {
         gearScanCancelRequested = false;
 
         if (report.untilFound()) {
-            send("Scanning " + report.structureLabel() + " for " + report.queryLabel() + " in rings, from "
+            send("Scanning " + report.structureLabel() + " in the " + describeDimension(report.dimension())
+                    + " for " + report.queryLabel() + " in rings, from "
                     + Math.min(GEAR_START_RADIUS, report.requestedRadius()) + " to " + report.requestedRadius()
                     + " blocks...");
         } else {
-            send("Scanning " + report.structureLabel() + " within " + report.requestedRadius() + " blocks for "
-                    + report.queryLabel() + "...");
+            send("Scanning " + report.structureLabel() + " in the " + describeDimension(report.dimension())
+                    + " within " + report.requestedRadius() + " blocks for " + report.queryLabel() + "...");
         }
         launchGearScan(report, settings.getResolvedCustomStructureSalts(), chatGearListener());
     }
@@ -1238,6 +1246,7 @@ public final class SeedMapperCommandHandler {
         int radius = -1;
         int limit = -1;
         int quality = -1;
+        int dimension = Integer.MIN_VALUE;
         List<SeedMapperGearScanService.EnchantRequirement> with = new ArrayList<>();
         List<SeedMapperGearScanService.EnchantRequirement> without = new ArrayList<>();
 
@@ -1261,6 +1270,17 @@ public final class SeedMapperCommandHandler {
                         throw new IllegalArgumentException("quality needs a number, for example quality 4");
                     }
                     quality = parseGearNumber(tokens.get(++i), "quality");
+                }
+                case "dimension" -> {
+                    if (i + 1 >= tokens.size()) {
+                        throw new IllegalArgumentException("dimension needs overworld, nether or end");
+                    }
+                    Integer parsedDimension = parseDimensionOrNull(tokens.get(++i));
+                    if (parsedDimension == null) {
+                        throw new IllegalArgumentException("dimension must be overworld, nether or end, not '"
+                                + tokens.get(i) + "'");
+                    }
+                    dimension = parsedDimension;
                 }
                 case "with", "without" -> {
                     if (i + 2 >= tokens.size()) {
@@ -1289,7 +1309,8 @@ public final class SeedMapperCommandHandler {
         if (item == null && itemRequired) {
             throw new IllegalArgumentException("an item is required, for example diamond_chestplate, chestplate, or * for any item");
         }
-        return new GearScanArgs(item, List.copyOf(with), List.copyOf(without), exact, radius, limit, untilFound, quality);
+        return new GearScanArgs(item, List.copyOf(with), List.copyOf(without), exact, radius, limit, untilFound,
+                quality, dimension);
     }
 
     private static int parseGearNumber(String token, String what) {
@@ -1325,21 +1346,19 @@ public final class SeedMapperCommandHandler {
         return List.copyOf(ids);
     }
 
-    private static String describeGearStructures(List<Integer> structureIds) {
-        ArrayList<String> names = new ArrayList<>();
-        try {
-            for (int structureId : structureIds) {
-                MemorySegment pointer = Cubiomes.struct2str(structureId);
-                String name = pointer == null || pointer.address() == 0L
-                        ? "structure"
-                        : pointer.getString(0).replace('_', ' ');
-                if (!names.contains(name)) {
-                    names.add(name);
-                }
-            }
-        } catch (RuntimeException | LinkageError ignored) {
-            names.clear();
+    /** The display name of a Cubiomes dimension, e.g. {@code Nether}. */
+    private static String describeDimension(int dimension) {
+        if (dimension == Cubiomes.DIM_NETHER()) {
+            return "Nether";
         }
+        if (dimension == Cubiomes.DIM_END()) {
+            return "End";
+        }
+        return "Overworld";
+    }
+
+    private static String describeGearStructures(List<Integer> structureIds) {
+        List<String> names = SeedMapperGearScanService.structureNameList(structureIds);
         if (names.isEmpty()) {
             return "structure";
         }
@@ -1370,11 +1389,17 @@ public final class SeedMapperCommandHandler {
         }
         GearReport report = outcome.report();
         SeedMapperGearScanService.ScanResult result = outcome.result();
-        String scanned = result.structures() + " structures, " + result.chests() + " chests, "
-                + result.elapsedMs() + " ms";
+                        String scanned = describeDimension(report.dimension()) + ": " + result.structures() + " structures, "
+                + result.chests() + " chests, " + result.elapsedMs() + " ms";
         if (result.cancelled()) {
             send("Gear scan cancelled after " + scanned + ".");
             return;
+        }
+        if (!result.skippedStructureIds().isEmpty()) {
+            send("Skipped " + SeedMapperGearScanService.structureNames(result.skippedStructureIds())
+                    + ": this build cannot predict chest loot in "
+                    + (result.skippedStructureIds().size() == 1 ? "it" : "them")
+                    + ", so the result below does not cover their chests.");
         }
         String radiusNote = result.radius() < report.requestedRadius()
                 ? " (radius reduced to stay within the scan budget)"
